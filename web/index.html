@@ -164,6 +164,18 @@
           <div class="toolbar jobs-toolbar">
             <input id="jobSearchInput" type="search" placeholder="Search jobs" aria-label="Search jobs" />
             <button id="jobSearchButton" type="button">Search</button>
+            <label class="inline-select-label">
+              Status
+              <select id="jobsStatusFilterSelect" aria-label="Filter jobs by status">
+                <option value="all" selected>All</option>
+                <option value="active">Active</option>
+                <option value="queued">Queued</option>
+                <option value="running">Running</option>
+                <option value="done">Done</option>
+                <option value="failed">Failed</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
+            </label>
             <button id="enableJobNotificationsButton" type="button" hidden title="Show a desktop notification when a background job finishes or fails">Notify on completion</button>
             <label class="inline-select-label">
               Rows
@@ -187,6 +199,7 @@
                 <th scope="col">Job</th>
                 <th scope="col">Status</th>
                 <th scope="col">Phase</th>
+                <th scope="col">When</th>
                 <th scope="col">Files</th>
                 <th scope="col">Error</th>
                 <th scope="col">Action</th>
@@ -218,6 +231,7 @@
               <option value="unreviewed">Unreviewed</option>
               <option value="approved">Approved</option>
               <option value="stale">Stale</option>
+              <option value="rejected">Rejected</option>
             </select>
           </label>
           <label class="inline-select-label">
@@ -237,6 +251,15 @@
             </select>
           </label>
           <label class="inline-select-label">
+            Quality
+            <select id="pdfQualityFilterSelect">
+              <option value="all" selected>All quality</option>
+              <option value="ready">Ready</option>
+              <option value="review">Needs review</option>
+              <option value="not_ready">Not ready</option>
+            </select>
+          </label>
+          <label class="inline-select-label">
             Category
             <select id="pdfCategoryFilterSelect">
               <option value="all" selected>All categories</option>
@@ -250,6 +273,10 @@
           >
             Auto-tag ungrouped
           </button>
+          <span id="pdfAutoTagProgress" class="auto-tag-progress" hidden>
+            <span id="pdfAutoTagProgressText"></span>
+            <span class="auto-tag-progress-track"><span id="pdfAutoTagProgressBar" class="auto-tag-progress-fill"></span></span>
+          </span>
           <label class="inline-select-label reviewer-label">
             Reviewer
             <input id="reviewerNameInput" type="text" autocomplete="name" placeholder="Your name" />
@@ -269,7 +296,9 @@
         <div id="libraryStatus" class="status"></div>
         <div id="pdfBulkActionBar" class="toolbar pdf-bulk-bar" hidden>
           <strong id="pdfBulkCountLabel">0 selected</strong>
-          <button id="pdfBulkTagButton" type="button">Tag selected</button>
+          <button id="pdfBulkApproveButton" type="button" title="Mark the selected sources as approved (asks for a reviewer name)">Approve</button>
+          <button id="pdfBulkRejectButton" type="button" title="Mark the selected sources as rejected — they keep indexing but rank far lower in answers">Reject</button>
+          <button id="pdfBulkTagButton" type="button">Tag group</button>
           <label class="inline-select-label">
             Move to
             <select id="pdfBulkCategorySelect">
@@ -277,8 +306,9 @@
             </select>
           </label>
           <button id="pdfBulkMoveButton" type="button" title="Move the selected documents into the chosen category (reuses existing vectors, no re-embedding)">Move</button>
-          <button id="pdfBulkRerunButton" type="button">Re-run selected</button>
-          <button id="pdfBulkDeleteButton" class="danger" type="button">Delete selected</button>
+          <button id="pdfBulkReindexButton" type="button" title="Rebuild the selected sources' index records without re-running ingestion">Re-index</button>
+          <button id="pdfBulkRerunButton" type="button" title="Re-run ingestion and indexing for each selected source">Re-run</button>
+          <button id="pdfBulkDeleteButton" class="danger" type="button">Delete</button>
           <button id="pdfBulkClearButton" type="button">Clear</button>
         </div>
         <div class="toolbar table-pager">
@@ -286,8 +316,8 @@
           <label class="inline-select-label">
             Rows
             <select id="pdfPageSizeSelect">
-              <option value="10" selected>10</option>
-              <option value="20">20</option>
+              <option value="10">10</option>
+              <option value="25" selected>25</option>
               <option value="50">50</option>
               <option value="100">100</option>
               <option value="all">All</option>
@@ -296,16 +326,17 @@
           <button id="prevPdfPageButton" type="button">Prev</button>
           <span id="pdfPageLabel"></span>
           <button id="nextPdfPageButton" type="button">Next</button>
+          <button id="pdfBulkSelectAllButton" type="button" title="Select every document matching the current filters (up to 500), across all pages">Select all matching</button>
         </div>
         <table id="pdfsTable" class="data-table pdf-table">
           <thead>
             <tr>
-              <th scope="col" class="pdf-select-col"><input id="pdfSelectAllCheckbox" type="checkbox" title="Select all untagged PDFs on this page" /></th>
+              <th scope="col" class="pdf-select-col"><input id="pdfSelectAllCheckbox" type="checkbox" title="Select all PDFs on this page" /></th>
               <th scope="col"><button type="button" class="th-sort" data-sort-key="filename" title="Sort by file name">PDF <span class="sort-indicator" aria-hidden="true"></span></button></th>
               <th scope="col"><button type="button" class="th-sort" data-sort-key="trust" title="Sort by trust review status">Status <span class="sort-indicator" aria-hidden="true"></span></button></th>
               <th scope="col"><button type="button" class="th-sort" data-sort-key="group" title="Sort by source group">Quality <span class="sort-indicator" aria-hidden="true"></span></button></th>
               <th scope="col"><button type="button" class="th-sort" data-sort-key="category" title="Sort by category">Category <span class="sort-indicator" aria-hidden="true"></span></button></th>
-              <th scope="col">Download</th>
+              <th scope="col"><button type="button" class="th-sort" data-sort-key="updated" title="Sort by last updated">Updated <span class="sort-indicator" aria-hidden="true"></span></button></th>
             </tr>
           </thead>
           <tbody id="pdfsBody" aria-label="PDF library"></tbody>
@@ -321,7 +352,7 @@
         <div class="toolbar" id="reviewSearchToolbar">
           <input id="searchInput" type="search" placeholder="Search indexed content" />
           <button id="searchButton" type="button">Search</button>
-          <label class="inline-select-label">
+          <label class="inline-select-label" id="indexCategoryLabel">
             Category
             <select id="indexCategorySelect" aria-label="Index category to browse">
               <option value="general" selected>General</option>
@@ -364,7 +395,18 @@
         </table>
         <div class="toolbar table-pager" id="docsPager" hidden>
           <strong>Documents</strong>
+          <label class="inline-select-label">
+            Rows
+            <select id="docsPageSizeSelect">
+              <option value="25" selected>25</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="all">All</option>
+            </select>
+          </label>
+          <button id="prevDocsPageButton" type="button">Prev</button>
           <span id="docsPageLabel"></span>
+          <button id="nextDocsPageButton" type="button">Next</button>
         </div>
         <table id="docsTable" class="data-table docs-table" hidden>
           <thead>
@@ -373,6 +415,7 @@
               <th scope="col">Document</th>
               <th scope="col">Status</th>
               <th scope="col">Group</th>
+              <th scope="col">Updated</th>
             </tr>
           </thead>
           <tbody id="docsBody"></tbody>
@@ -709,12 +752,17 @@
           <div class="pdf-preview-header-actions">
             <button id="pdfPreviewModePdf" type="button">PDF</button>
             <button id="pdfPreviewModeText" type="button">Extracted text</button>
+            <button id="pdfPreviewAskButton" type="button" title="Start a question about this document in the Ask tab">Ask about this</button>
+            <button id="pdfPreviewOpenInReviewButton" type="button" title="Open this document's index records in the Review tab">Open in Review</button>
             <a id="pdfPreviewDownloadLink" href="#" download>Download</a>
             <button id="pdfPreviewCloseButton" type="button">Close</button>
           </div>
         </div>
-        <iframe id="pdfPreviewFrame" title="PDF preview" hidden></iframe>
-        <div id="pdfPreviewText" class="rendered pdf-preview-text" hidden></div>
+        <div class="pdf-preview-body">
+          <div id="pdfPreviewLoading" class="pdf-preview-loading" hidden><span class="spinner" aria-hidden="true"></span>Loading preview…</div>
+          <iframe id="pdfPreviewFrame" title="PDF preview" hidden></iframe>
+          <div id="pdfPreviewText" class="rendered pdf-preview-text" hidden></div>
+        </div>
         <p id="pdfPreviewFallback" class="status" hidden>Preview unavailable — use the download link above.</p>
       </div>
     </div>

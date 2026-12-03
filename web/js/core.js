@@ -16,14 +16,21 @@ const state = {
   vectorRelevanceFloor: 0.7,
   pdfSearch: "",
   pdfOffset: 0,
-  pdfLimit: 10,
-  pdfPageSize: "10",
+  pdfLimit: 25,
+  pdfPageSize: "25",
   pdfTotal: 0,
+  pdfQualityFilter: "all",
+  docsSearch: "",
+  docsOffset: 0,
+  docsLimit: 25,
+  docsPageSize: "25",
+  docsTotal: 0,
   jobsOffset: 0,
   jobsLimit: 10,
   jobsPageSize: "10",
   jobsTotal: 0,
   jobSearch: "",
+  jobsStatusFilter: "all",
   jobsActive: false,
   activeTab: "chat",
   pdfsLoaded: false,
@@ -33,6 +40,7 @@ const state = {
   jobsRenderedUrl: "",
   pdfsFetchSeq: 0,
   jobsFetchSeq: 0,
+  pdfsAbortController: null,
   indexLoaded: false,
   indexDirty: true,
   indexRenderedUrl: "",
@@ -184,8 +192,12 @@ const els = {
   pdfGroupFilterSelect: document.getElementById("pdfGroupFilterSelect"),
   pdfTrustFilterSelect: document.getElementById("pdfTrustFilterSelect"),
   pdfStatusFilterSelect: document.getElementById("pdfStatusFilterSelect"),
+  pdfQualityFilterSelect: document.getElementById("pdfQualityFilterSelect"),
   pdfCategoryFilterSelect: document.getElementById("pdfCategoryFilterSelect"),
   pdfAutoTagButton: document.getElementById("pdfAutoTagButton"),
+  pdfAutoTagProgress: document.getElementById("pdfAutoTagProgress"),
+  pdfAutoTagProgressText: document.getElementById("pdfAutoTagProgressText"),
+  pdfAutoTagProgressBar: document.getElementById("pdfAutoTagProgressBar"),
   reviewerNameInput: document.getElementById("reviewerNameInput"),
   libraryStatus: document.getElementById("libraryStatus"),
   pdfPreviewOverlay: document.getElementById("pdfPreviewOverlay"),
@@ -194,6 +206,9 @@ const els = {
   pdfPreviewFallback: document.getElementById("pdfPreviewFallback"),
   pdfPreviewDownloadLink: document.getElementById("pdfPreviewDownloadLink"),
   pdfPreviewCloseButton: document.getElementById("pdfPreviewCloseButton"),
+  pdfPreviewOpenInReviewButton: document.getElementById("pdfPreviewOpenInReviewButton"),
+  pdfPreviewAskButton: document.getElementById("pdfPreviewAskButton"),
+  pdfPreviewLoading: document.getElementById("pdfPreviewLoading"),
   appSidebar: document.getElementById("appSidebar"),
   sidebarCollapseButton: document.getElementById("sidebarCollapseButton"),
   themeToggleButton: document.getElementById("themeToggleButton"),
@@ -227,6 +242,7 @@ const els = {
   jobsPageSizeSelect: document.getElementById("jobsPageSizeSelect"),
   jobSearchInput: document.getElementById("jobSearchInput"),
   jobSearchButton: document.getElementById("jobSearchButton"),
+  jobsStatusFilterSelect: document.getElementById("jobsStatusFilterSelect"),
   jobsBody: document.getElementById("jobsBody"),
   enableJobNotificationsButton: document.getElementById("enableJobNotificationsButton"),
   jobsStrip: document.getElementById("jobsStrip"),
@@ -314,10 +330,18 @@ const els = {
   pdfBulkActionBar: document.getElementById("pdfBulkActionBar"),
   pdfBulkCountLabel: document.getElementById("pdfBulkCountLabel"),
   pdfBulkTagButton: document.getElementById("pdfBulkTagButton"),
+  pdfBulkSelectAllButton: document.getElementById("pdfBulkSelectAllButton"),
+  pdfBulkApproveButton: document.getElementById("pdfBulkApproveButton"),
+  pdfBulkRejectButton: document.getElementById("pdfBulkRejectButton"),
   pdfBulkCategorySelect: document.getElementById("pdfBulkCategorySelect"),
   pdfBulkMoveButton: document.getElementById("pdfBulkMoveButton"),
+  pdfBulkReindexButton: document.getElementById("pdfBulkReindexButton"),
   pdfBulkClearButton: document.getElementById("pdfBulkClearButton"),
   indexCategorySelect: document.getElementById("indexCategorySelect"),
+  prevDocsPageButton: document.getElementById("prevDocsPageButton"),
+  nextDocsPageButton: document.getElementById("nextDocsPageButton"),
+  docsPageSizeSelect: document.getElementById("docsPageSizeSelect"),
+  docsTable: document.getElementById("docsTable"),
   chatCategoryChips: document.getElementById("chatCategoryChips"),
   adminCategoriesStatus: document.getElementById("adminCategoriesStatus"),
   adminCategoryKeyInput: document.getElementById("adminCategoryKeyInput"),
@@ -1038,7 +1062,7 @@ function chooseSourceGroup() {
 }
 
 
-function visibleUntaggedRowCheckboxes() {
+function visibleRowCheckboxes() {
   if (!els.pdfsBody) {
     return [];
   }
@@ -1046,8 +1070,8 @@ function visibleUntaggedRowCheckboxes() {
 }
 
 
-function selectAllUntaggedPdfs(checked) {
-  const checkboxes = visibleUntaggedRowCheckboxes();
+function selectAllVisiblePdfs(checked) {
+  const checkboxes = visibleRowCheckboxes();
   for (const checkbox of checkboxes) {
     const hash = checkbox.dataset.pdfSelect || "";
     checkbox.checked = checked;
@@ -1059,6 +1083,42 @@ function selectAllUntaggedPdfs(checked) {
   }
   updatePdfBulkBar();
   syncPdfSelectAllState();
+}
+
+
+// Delay-driven helper for search-as-you-type: the wrapped fn fires once, after
+// the caller stops emitting events for `waitMs`.
+function debounce(fn, waitMs) {
+  let timer = null;
+  return function debounced(...args) {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => fn.apply(this, args), waitMs);
+  };
+}
+
+
+// Wraps case-insensitive occurrences of `needle` in <mark> so table rows show
+// WHY they matched the current search. The text is escaped segment-by-segment,
+// so the needle can never inject markup. Needles under 2 characters (or empty)
+// leave the plain escaped text — single characters match noise everywhere.
+function highlightMatchesHtml(rawText, needle) {
+  const text = String(rawText ?? "");
+  const query = String(needle || "").trim();
+  if (query.length < 2) {
+    return escapeHtml(text);
+  }
+  const lowerText = text.toLowerCase();
+  const lowerQuery = query.toLowerCase();
+  let out = "";
+  let cursor = 0;
+  let index = lowerText.indexOf(lowerQuery, cursor);
+  while (index !== -1) {
+    out += escapeHtml(text.slice(cursor, index));
+    out += `<mark class="search-match">${escapeHtml(text.slice(index, index + query.length))}</mark>`;
+    cursor = index + query.length;
+    index = lowerText.indexOf(lowerQuery, cursor);
+  }
+  return out + escapeHtml(text.slice(cursor));
 }
 
 
@@ -1080,6 +1140,38 @@ function formatBrowserTimestamp(value) {
     second: "2-digit",
     timeZoneName: "short",
   }).format(date);
+}
+
+
+// Compact "3d ago" rendering for table cells; the absolute time goes in the
+// title attribute. Falls back to the raw text for unparsable values.
+function formatRelativeTimestamp(value) {
+  const text = String(value || "").trim();
+  if (!text) {
+    return "";
+  }
+  const then = new Date(text).getTime();
+  if (Number.isNaN(then)) {
+    return text;
+  }
+  const seconds = Math.round((Date.now() - then) / 1000);
+  if (seconds < 45) {
+    return "just now";
+  }
+  const steps = [
+    [31536000, (n) => `${n}y ago`],
+    [2592000, (n) => `${n}mo ago`],
+    [604800, (n) => `${n}w ago`],
+    [86400, (n) => `${n}d ago`],
+    [3600, (n) => `${n}h ago`],
+    [60, (n) => `${n}m ago`],
+  ];
+  for (const [unitSeconds, render] of steps) {
+    if (seconds >= unitSeconds) {
+      return render(Math.floor(seconds / unitSeconds));
+    }
+  }
+  return `${seconds}s ago`;
 }
 
 
@@ -1675,7 +1767,7 @@ export {
   reloadAfterCacheClear,
   renderMarkdown,
   requestJson,
-  selectAllUntaggedPdfs,
+  selectAllVisiblePdfs,
   setApiKey,
   setCookie,
   setStatus,
@@ -1692,7 +1784,10 @@ export {
   stopGeneration,
   toastError,
   updatePageControls,
-  visibleUntaggedRowCheckboxes,
+  visibleRowCheckboxes,
+  debounce,
+  formatRelativeTimestamp,
+  highlightMatchesHtml,
 };
 
 // ---------------------------------------------------------------------------

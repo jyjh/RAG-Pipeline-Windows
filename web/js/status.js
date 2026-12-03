@@ -1,6 +1,6 @@
 // Server status: health/update polling, job queue table, jobs strip, notifications.
 
-import { ANSWER_PRESET_LABELS, MIN_SERVER_POLL_INTERVAL_MS, confirmAction, els, escapeHtml, firstErrorText, formatEta, getCookie, markIndexDirty, numericSetting, requestJson, setCookie, setStatus, showToast, sleep, state, toastError, updatePageControls } from "./core.js";
+import { ANSWER_PRESET_LABELS, MIN_SERVER_POLL_INTERVAL_MS, confirmAction, els, escapeHtml, firstErrorText, formatBrowserTimestamp, formatEta, formatRelativeTimestamp, highlightMatchesHtml, getCookie, markIndexDirty, numericSetting, requestJson, setCookie, setStatus, showToast, sleep, state, toastError, updatePageControls } from "./core.js";
 import { refreshPdfs } from "./library.js";
 import { renderJobRows } from "./chat.js";
 import { SITE_VERSION_COOKIE, activateTab, showCachePrompt, welcomeTutorialPromptOpen } from "./shell.js";
@@ -425,14 +425,30 @@ function flushFailedToasts() {
     const { label, detail } = batch[0];
     showToast(`${label} failed${detail ? `: ${detail}` : ""}.`, {
       kind: "error",
-      onClick: () => activateTab("upload"),
+      // Land the user on the Documents tab already filtered to failures —
+      // the toast click is the natural "show me what broke" moment.
+      onClick: () => showJobsFilteredByStatus("failed"),
     });
     return;
   }
   showToast(`${batch.length} jobs failed — open Documents for the errors.`, {
     kind: "error",
-    onClick: () => activateTab("upload"),
+    onClick: () => showJobsFilteredByStatus("failed"),
   });
+}
+
+
+// Switch to the Documents tab with the jobs table pre-filtered to one status
+// (also used by the toolbar select's own state handling).
+function showJobsFilteredByStatus(status) {
+  const value = String(status || "all");
+  state.jobsStatusFilter = value;
+  if (els.jobsStatusFilterSelect) {
+    els.jobsStatusFilterSelect.value = value;
+  }
+  state.jobsOffset = 0;
+  activateTab("upload");
+  refreshJobs({ force: true });
 }
 
 
@@ -479,11 +495,21 @@ function updateJobsStrip(jobs, activeCount) {
     activeJobs.find((job) => String(job.status) === "running") ||
     activeJobs.find((job) => String(job.status) === "paused_for_queries") ||
     activeJobs[0];
-  const phase = String((running && running.phase) || running.status || "working");
-  const progressText = running ? formatJobProgressText(running) : "";
   const extraCount = Math.max(0, (Number(activeCount) || activeJobs.length) - 1);
   const extraLabel = extraCount > 0 ? ` · +${extraCount} more job${extraCount === 1 ? "" : "s"}` : "";
-  els.jobsStripText.textContent = `${phase}${progressText ? ` — ${progressText}` : ""}${extraLabel}`;
+  let text;
+  if (running) {
+    const phase = String(running.phase || running.status || "working");
+    const progressText = formatJobProgressText(running);
+    text = `${phase}${progressText ? ` — ${progressText}` : ""}${extraLabel}`;
+  } else {
+    // The visible page can hold none of the active jobs (pagination or a
+    // status filter narrowed the list): say how many are running instead of
+    // reading them off an undefined row.
+    const count = Math.max(Number(activeCount) || 0, activeJobs.length);
+    text = `${count} job${count === 1 ? "" : "s"} in progress${extraLabel}`;
+  }
+  els.jobsStripText.textContent = text;
   strip.hidden = false;
 }
 
@@ -510,12 +536,35 @@ function createJobRow(job) {
     <td>${escapeHtml(jobId.slice(0, 8))}</td>
     <td>${escapeHtml(job.status)}</td>
     <td>${escapeHtml(job.phase)}${progressBlock}</td>
-    <td>${escapeHtml((job.filenames || []).join(", "))}</td>
+    <td>${jobWhenCell(job)}</td>
+    <td>${highlightMatchesHtml((job.filenames || []).join(", "), state.jobSearch)}</td>
     <td>${escapeHtml(job.error || "")}${logBlock}</td>
     <td><div class="job-actions">${cancelButton}</div></td>
   `;
   row.dataset.jobStatus = String(job.status || "");
   return row;
+}
+
+
+// "When": relative time anchored at the most informative timestamp (finished,
+// else started, else created), with the absolute times and run duration in the
+// hover title so a long queue can be read at a glance.
+function jobWhenCell(job) {
+  const anchor = job.finished_at || job.started_at || job.created_at || "";
+  const relative = formatRelativeTimestamp(anchor);
+  if (!relative) {
+    return `<span class="job-when">—</span>`;
+  }
+  const durationSeconds = job.started_at && job.finished_at
+    ? (new Date(job.finished_at).getTime() - new Date(job.started_at).getTime()) / 1000
+    : 0;
+  const title = [
+    job.created_at ? `Created ${formatBrowserTimestamp(job.created_at)}` : "",
+    job.started_at ? `Started ${formatBrowserTimestamp(job.started_at)}` : "",
+    job.finished_at ? `Finished ${formatBrowserTimestamp(job.finished_at)}` : "",
+    durationSeconds > 0 ? `Ran ${formatEta(durationSeconds)}` : "",
+  ].filter(Boolean).join(" · ");
+  return `<span class="job-when" title="${escapeHtml(title)}">${escapeHtml(relative)}</span>`;
 }
 
 
@@ -580,10 +629,14 @@ async function refreshJobs(options = {}) {
     const offset = renderTable ? state.jobsOffset : 0;
     const limit = renderTable ? state.jobsLimit : 10;
     const search = renderTable ? state.jobSearch : "";
+    // The background poll stays unfiltered: it watches the newest jobs so
+    // completion toasts fire regardless of the table's current filter.
+    const statusFilter = renderTable ? (state.jobsStatusFilter || "all") : "all";
     const params = new URLSearchParams({
       offset: String(offset),
       limit: String(limit),
       search,
+      status: statusFilter,
     });
     const url = `/api/jobs?${params}`;
     const data = await requestJson(url);
@@ -837,6 +890,7 @@ export {
   scheduleUpdatePolling,
   setUpdateButton,
   shortSha,
+  showJobsFilteredByStatus,
   siteVersionFromStatus,
   trackJobTransitions,
   updateComposerSettingsSummary,

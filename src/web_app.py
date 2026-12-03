@@ -582,6 +582,9 @@ def _nonempty_str(value: Any, default: str) -> str:
 JOBS_MAX_PAGE_SIZE = 500  # == MAX_JOB_HISTORY: "All" still covers all retained jobs
 PDFS_MAX_PAGE_SIZE = 500
 INDEX_SUMMARIES_MAX_PAGE_SIZE = 2000
+# One bulk request may touch at most this many sources (delete/reprocess/
+# reindex/trust): bounds the per-request registry/index mutation work.
+BULK_PDF_MAX_HASHES = 500
 
 
 def _page_slice(
@@ -3508,7 +3511,7 @@ def _file_signature(*paths: Path) -> str:
     parts: list[str] = []
     for path in paths:
         try:
-            stat = path.stat()
+            stat = Path(path).stat()
         except OSError:
             parts.append(f"{path}:missing")
             continue
@@ -3833,6 +3836,7 @@ def _pdf_entry_for_response(
     upload_path: str = "",
     source_pdf_path: str = "",
     processed_markdown_path: str = "",
+    created_at: str = "",
     updated_at: str = "",
     last_interrupted_at: str = "",
     last_interrupted_job_id: str = "",
@@ -3867,6 +3871,7 @@ def _pdf_entry_for_response(
         "upload_path": upload_path,
         "source_pdf_path": source_pdf_path,
         "processed_markdown_path": processed_markdown_path,
+        "created_at": created_at,
         "updated_at": updated_at,
         "last_interrupted_at": last_interrupted_at,
         "last_interrupted_job_id": last_interrupted_job_id,
@@ -3901,6 +3906,7 @@ def _pdf_source_fields(
             "status": str(entry.get("status", "")),
             "upload_path": str(entry.get("upload_path", "")),
             "processed_markdown_path": str(entry.get("processed_markdown_path", "")),
+            "created_at": str(entry.get("created_at", "")),
             "updated_at": str(entry.get("updated_at", "")),
             "last_interrupted_at": str(entry.get("last_interrupted_at", "")),
             "last_interrupted_job_id": str(entry.get("last_interrupted_job_id", "")),
@@ -3921,6 +3927,7 @@ def _pdf_source_fields(
             "upload_path": str(current.get("upload_path") or ""),
             "source_pdf_path": str(entry.get("source_pdf_path", "")),
             "processed_markdown_path": str(entry.get("processed_markdown_path", "")),
+            "created_at": str(current.get("created_at", "") or entry.get("updated_at", "")),
             "updated_at": str(entry.get("updated_at", current.get("updated_at", ""))),
             "last_interrupted_at": str(current.get("last_interrupted_at", "")),
             "last_interrupted_job_id": str(current.get("last_interrupted_job_id", "")),
@@ -3933,6 +3940,60 @@ def _pdf_source_fields(
     return fields
 
 
+# Quality labels need one markdown stat per document, and the Library asks for
+# facets on every listing. Cache the hash->label map keyed on every store a
+# label depends on (registry, source map, trust registry, general + per-
+# category manifests, workspace dirs) so repeat polls are dict lookups and any
+# ingest/trust/index change recomputes exactly once.
+_QUALITY_LABEL_CACHE: dict[str, dict[str, str]] = {}
+_QUALITY_LABEL_CACHE_LOCK = threading.Lock()
+_QUALITY_LABEL_CACHE_MAX = 4
+
+
+def _quality_label_cache_key(
+    *,
+    registry_path: Path,
+    processed_dir: Path,
+    root_dir: Path,
+    data_dir: Path,
+    scope: str,
+) -> str:
+    category_manifest_sigs: list[str] = []
+    try:
+        for entry in sorted((DB_DIR / "categories").iterdir()):
+            category_manifest_sigs.append(_file_signature(entry / INDEX_MANIFEST_FILENAME))
+    except OSError:
+        pass
+    return "|".join(
+        (
+            f"reg:{registry_state_version(registry_path)}",
+            f"srcmap:{source_map_state_version(processed_dir)}",
+            # The per-category manifest signatures are already opaque strings;
+            # they join into this key directly (feeding them back into
+            # _file_signature would stat() the strings and crash).
+            _file_signature(DOCUMENT_TRUST_PATH, DB_DIR / INDEX_MANIFEST_FILENAME),
+            *category_manifest_sigs,
+            f"cats:{_category_store().state_version()}",
+            f"root:{root_dir}",
+            f"data:{data_dir}",
+            f"scope:{scope}",
+        )
+    )
+
+
+def _quality_labels_cached(key: str) -> dict[str, str] | None:
+    with _QUALITY_LABEL_CACHE_LOCK:
+        cached = _QUALITY_LABEL_CACHE.get(key)
+        return dict(cached) if cached is not None else None
+
+
+def _quality_labels_store(key: str, labels: dict[str, str]) -> None:
+    with _QUALITY_LABEL_CACHE_LOCK:
+        _QUALITY_LABEL_CACHE[key] = dict(labels)
+        while len(_QUALITY_LABEL_CACHE) > _QUALITY_LABEL_CACHE_MAX:
+            _QUALITY_LABEL_CACHE.pop(next(iter(_QUALITY_LABEL_CACHE)))
+
+
 def list_pdf_documents(
     *,
     search: str = "",
@@ -3942,6 +4003,8 @@ def list_pdf_documents(
     trust_status: str = "",
     category: str = "",
     status: str = "",
+    quality: str = "",
+    facets: bool = False,
     sort: str = "",
     registry_path: Path | None = None,
     processed_dir: Path | None = None,
@@ -3993,6 +4056,27 @@ def list_pdf_documents(
         trust_by_hash[source_hash] = _normalize_trust_entry(source_hash, trust_documents.get(source_hash))
         rows.append(row)
 
+    # Quality labels cost a markdown stat + manifest lookup per row, so they
+    # are memoized per call: the quality facet, the quality filter, and the
+    # enriched page rows share one computation per document.
+    quality_labels: dict[str, str] = {}
+
+    def _row_quality_label(item: dict[str, Any]) -> str:
+        source_hash = str(item.get("hash") or "")
+        label = quality_labels.get(source_hash)
+        if label is None:
+            trust = trust_by_hash.get(source_hash) or _normalize_trust_entry(
+                source_hash, trust_documents.get(source_hash)
+            )
+            label = str(
+                _document_quality(
+                    item, manifest=_manifest_for(item), trust=trust, root_dir=root_dir
+                ).get("label")
+                or "review"
+            )
+            quality_labels[source_hash] = label
+        return label
+
     # Filter before sorting: the common single-hash lookup would otherwise
     # sort the entire corpus only to keep one row.
     if allowed_categories is not None:
@@ -4001,6 +4085,65 @@ def list_pdf_documents(
             for item in rows
             if str(item.get("category") or GENERAL_CATEGORY_KEY) in allowed_categories
         ]
+
+    def _count_rows(key_fn) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for item in rows:
+            key = key_fn(item)
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    # Quality labels for the whole visible corpus are needed whenever the
+    # caller asks for facets or the quality filter. Seed from the
+    # signature-keyed cache so repeat polls skip the per-document stat walk;
+    # on a miss compute once and store.
+    quality_filter = (quality or "").strip().lower()
+    needs_quality_labels = bool(facets) or bool(quality_filter and quality_filter != "all")
+    if needs_quality_labels:
+        scope = (
+            ",".join(sorted(allowed_categories)) if allowed_categories is not None else "all"
+        )
+        cache_key = _quality_label_cache_key(
+            registry_path=registry_path or PDF_REGISTRY_PATH,
+            processed_dir=processed_dir or PROCESSED_DIR,
+            root_dir=root_dir,
+            data_dir=data_dir,
+            scope=scope,
+        )
+        cached_labels = _quality_labels_cached(cache_key)
+        if cached_labels is not None:
+            quality_labels.update(cached_labels)
+        else:
+            for item in rows:
+                _row_quality_label(item)
+            _quality_labels_store(cache_key, quality_labels)
+
+    # Facet counts answer "what would I see if I picked this value alone": they
+    # cover the permission-scoped corpus (after the filter above, before the
+    # search and facet filters below), so dropdown numbers stay stable while
+    # filtering and a restricted identity never sees out-of-scope counts.
+    facet_counts: dict[str, dict[str, int]] = {}
+    if facets:
+        facet_counts = {
+            "status": _count_rows(lambda item: str(item.get("status") or "none")),
+            "source_group": _count_rows(
+                lambda item: str(
+                    trust_by_hash[str(item.get("hash") or "")].get("source_group")
+                    or SOURCE_GROUP_UNGROUPED
+                )
+            ),
+            "trust_status": _count_rows(
+                lambda item: str(
+                    trust_by_hash[str(item.get("hash") or "")].get("review_status")
+                    or "unreviewed"
+                )
+            ),
+            "category": _count_rows(
+                lambda item: str(item.get("category") or GENERAL_CATEGORY_KEY)
+            ),
+            "quality": _count_rows(_row_quality_label),
+        }
+
     query = search.strip().lower()
     if query:
         rows = [
@@ -4023,6 +4166,15 @@ def list_pdf_documents(
         rows.sort(key=lambda item: str(item.get("filename") or "").lower(), reverse=reverse)
     elif sort_key == "updated":
         rows.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=reverse)
+    elif sort_key == "created":
+        rows.sort(key=lambda item: str(item.get("created_at") or ""), reverse=reverse)
+    elif sort_key == "chunks":
+        rows.sort(
+            key=lambda item: int(
+                (_index_manifest_stats(item, _manifest_for(item)) or {}).get("chunk_count") or 0
+            ),
+            reverse=reverse,
+        )
     elif sort_key == "group":
         rows.sort(
             key=lambda item: _trust_value(item, "source_group") or SOURCE_GROUP_UNGROUPED,
@@ -4084,6 +4236,10 @@ def list_pdf_documents(
     if status_filter and status_filter != "all":
         expected_status = "" if status_filter == "none" else status_filter
         rows = [item for item in rows if str(item.get("status") or "") == expected_status]
+    # Quality facet (ready/review/not_ready): label semantics live in
+    # _document_quality; here it only narrows the listing.
+    if quality_filter and quality_filter != "all":
+        rows = [item for item in rows if _row_quality_label(item) == quality_filter]
     page = _page_slice(rows, offset=offset, limit=limit, cap=PDFS_MAX_PAGE_SIZE)
 
     # Enrich (path stats, trust, markdown quality) only the rows on the page so
@@ -4104,6 +4260,7 @@ def list_pdf_documents(
             upload_path=str(row.get("upload_path", "")),
             source_pdf_path=str(row.get("source_pdf_path", "")),
             processed_markdown_path=str(row.get("processed_markdown_path", "")),
+            created_at=str(row.get("created_at", "")),
             updated_at=str(row.get("updated_at", "")),
             last_interrupted_at=str(row.get("last_interrupted_at", "")),
             last_interrupted_job_id=str(row.get("last_interrupted_job_id", "")),
@@ -4113,14 +4270,23 @@ def list_pdf_documents(
         )
         item["trust"] = trust
         item["category"] = str(row.get("category") or GENERAL_CATEGORY_KEY)
-        item["quality"] = _document_quality(item, manifest=manifest, trust=trust, root_dir=root_dir)
+        # Same manifest the listing-time status rewrite and the quality facet
+        # use: a category document's stats live in its category manifest, so
+        # the row badge, the filter counts, and the filter itself can never
+        # disagree about a document's quality.
+        item["quality"] = _document_quality(
+            item, manifest=_manifest_for(row), trust=trust, root_dir=root_dir
+        )
         page_rows.append(item)
-    return {
+    result: dict[str, Any] = {
         "pdfs": page_rows,
         "total": page["total"],
         "offset": page["offset"],
         "limit": page["limit"],
     }
+    if facets:
+        result["facets"] = facet_counts
+    return result
 
 
 def _job_scope_category(job: dict[str, Any]) -> str:
@@ -4145,14 +4311,26 @@ def list_job_rows(
     offset: int = 0,
     limit: int | None = 10,
     search: str = "",
+    status_filter: str = "all",
     allowed_categories: set[str] | None = None,
 ) -> dict[str, Any]:
     jobs = job_queue.list_jobs()
+    # active_count stays unfiltered: it drives the 2s active-job poll cadence
+    # and the global jobs strip, neither of which cares about the table filter.
     active_count = sum(
         1
         for job in jobs
         if str(job.get("status") or "") in {"queued", "running", "paused_for_queries"}
     )
+    if status_filter and status_filter != "all":
+        if status_filter == "active":
+            jobs = [
+                job
+                for job in jobs
+                if str(job.get("status") or "") in {"queued", "running", "paused_for_queries"}
+            ]
+        else:
+            jobs = [job for job in jobs if str(job.get("status") or "") == status_filter]
     query = search.strip().lower()
     if query:
         jobs = [
@@ -4789,8 +4967,14 @@ PermissionSetUpdateRequest.__module__ = __name__
 
 class BulkDocumentTrustRequest(BaseModel):
     source_hashes: list[str] = Field(default_factory=list)
-    source_group: str
+    # Either a group tag or a review verdict (or both) must be supplied.
+    source_group: str | None = None
+    review_status: str | None = None
     reviewed_by: str | None = None
+
+
+class BulkPdfHashesRequest(BaseModel):
+    source_hashes: list[str] = Field(default_factory=list)
 
 
 RenderRequest = import_split_class("src.web_app_classes.render_request", "RenderRequest")
@@ -7928,7 +8112,10 @@ async def restore_index(request: Request):
 
 
 @app.get("/api/jobs")
-def list_jobs(request: Request, offset: int = 0, limit: int = 10, search: str = ""):
+def list_jobs(request: Request, offset: int = 0, limit: int = 10, search: str = "", status: str = "all"):
+    status_filter = status.strip().lower() or "all"
+    if status_filter not in {"all", "active", "queued", "running", "paused_for_queries", "done", "failed", "cancelled"}:
+        raise HTTPException(status_code=400, detail=f"Unknown job status filter: {status}")
     # Seed the ETag from the queue's monotonically incremented state version
     # BEFORE building the payload, mirroring /api/pdfs: the 2s active-job poll
     # can then 304 without paying the O(all-jobs) serialization. The version
@@ -7942,12 +8129,14 @@ def list_jobs(request: Request, offset: int = 0, limit: int = 10, search: str = 
         offset,
         limit,
         search,
+        status_filter,
         _identity_scope_signature(request),
     )
     if not_modified := _not_modified_or_etag(request, seed):
         return not_modified
     payload = list_job_rows(
         offset=offset, limit=resolved_limit, search=search,
+        status_filter=status_filter,
         allowed_categories=allowed_categories,
     )
     return _etagged_json(request, payload, seed)
@@ -8187,6 +8376,8 @@ def pdf_documents(
     trust_status: str = "",
     category: str = "",
     status: str = "",
+    quality: str = "",
+    facets: bool = False,
     sort: str = "",
 ):
     # An explicitly requested category outside the identity's permission set
@@ -8219,6 +8410,8 @@ def pdf_documents(
         sort=sort,
         category=category,
         status=status,
+        quality=quality,
+        facets=int(facets),
     )
     if not_modified := _not_modified_or_etag(request, seed):
         return not_modified
@@ -8232,6 +8425,8 @@ def pdf_documents(
         sort=sort,
         category=category,
         status=status,
+        quality=quality,
+        facets=facets,
         allowed_categories=allowed_categories,
     )
     return _etagged_json(request, payload, seed)
@@ -8369,10 +8564,12 @@ def pdf_markdown_text(request: Request, source_hash: str):
     return {"markdown": text}
 
 
-@app.delete("/api/pdfs/{source_hash}")
-def delete_pdf(request: Request, source_hash: str):
-    _require_write_identity(request)
-    _require_source_category_allowed(request, source_hash)
+def _delete_pdf_document_payload(source_hash: str) -> dict[str, Any]:
+    """Delete one source (registry row, files, index records, trust entry).
+
+    Shared by the single-doc DELETE and the bulk endpoint; raises the same
+    HTTPException taxonomy per hash.
+    """
     _ensure_index_mutation_allowed()
     try:
         return delete_pdf_document(
@@ -8390,6 +8587,89 @@ def delete_pdf(request: Request, source_hash: str):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/pdfs/{source_hash}")
+def delete_pdf(request: Request, source_hash: str):
+    _require_write_identity(request)
+    _require_source_category_allowed(request, source_hash)
+    return _delete_pdf_document_payload(source_hash)
+
+
+def _bulk_pdf_job_op(
+    request: Request,
+    payload: BulkPdfHashesRequest,
+    *,
+    enqueue_one,
+    verb: str,
+) -> dict[str, Any]:
+    """Enqueue a per-source job (reprocess/reindex) for many hashes at once.
+
+    Permissions are resolved for the whole batch before anything is queued;
+    per-hash failures (403/404) land in ``failed`` without aborting the rest.
+    """
+    _require_write_identity(request)
+    hashes, failed = _bulk_scoped_hashes(request, payload.source_hashes)
+    queued: list[dict[str, str]] = []
+    for source_hash in hashes:
+        try:
+            job = enqueue_one(source_hash)
+        except HTTPException as exc:
+            failed.append({"source_hash": source_hash, "error": str(exc.detail)})
+            continue
+        except (PermissionError, FileNotFoundError, ValueError) as exc:
+            failed.append({"source_hash": source_hash, "error": str(exc)})
+            continue
+        queued.append({"source_hash": source_hash, "job_id": str(getattr(job, "id", "") or "")})
+    return {"verb": verb, "queued": queued, "failed": failed}
+
+
+@app.post("/api/pdfs/delete-bulk")
+def delete_pdf_bulk(request: Request, payload: BulkPdfHashesRequest):
+    _require_write_identity(request)
+    hashes, failed = _bulk_scoped_hashes(request, payload.source_hashes)
+    deleted: list[str] = []
+    for source_hash in hashes:
+        try:
+            _delete_pdf_document_payload(source_hash)
+        except HTTPException as exc:
+            failed.append({"source_hash": source_hash, "error": str(exc.detail)})
+            continue
+        deleted.append(source_hash)
+    return {"deleted": deleted, "failed": failed}
+
+
+@app.post("/api/pdfs/reprocess-bulk")
+def reprocess_pdf_bulk(request: Request, payload: BulkPdfHashesRequest):
+    return _bulk_pdf_job_op(
+        request,
+        payload,
+        enqueue_one=lambda source_hash: enqueue_source_reprocess(
+            source_hash,
+            registry_path=PDF_REGISTRY_PATH,
+            processed_dir=PROCESSED_DIR,
+            staging_root=STAGING_DIR,
+            root_dir=ROOT_DIR,
+            data_dir=DATA_DIR,
+        ),
+        verb="reprocess",
+    )
+
+
+@app.post("/api/pdfs/reindex-bulk")
+def reindex_pdf_bulk(request: Request, payload: BulkPdfHashesRequest):
+    return _bulk_pdf_job_op(
+        request,
+        payload,
+        enqueue_one=lambda source_hash: enqueue_source_reindex(
+            source_hash,
+            registry_path=PDF_REGISTRY_PATH,
+            processed_dir=PROCESSED_DIR,
+            root_dir=ROOT_DIR,
+            data_dir=DATA_DIR,
+        ),
+        verb="reindex",
+    )
 
 
 @app.post("/api/pdfs/{source_hash}/reprocess")
@@ -8445,48 +8725,81 @@ def update_pdf_trust(request: Request, source_hash: str, payload: DocumentTrustR
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/pdfs/trust/bulk")
-def update_pdf_trust_bulk(request: Request, payload: BulkDocumentTrustRequest):
-    _require_write_identity(request)
-    source_group = normalize_source_group(payload.source_group)
-    if source_group not in TRUST_SOURCE_GROUPS or source_group == SOURCE_GROUP_UNGROUPED:
-        choices = ", ".join(sorted(group for group in TRUST_SOURCE_GROUPS if group != SOURCE_GROUP_UNGROUPED))
-        raise HTTPException(status_code=400, detail=f"source_group must be one of: {choices}")
+def _bulk_scoped_hashes(request: Request, raw_hashes: list[Any]) -> tuple[list[str], list[dict[str, str]]]:
+    """Dedupe/validate a bulk hash list and drop hashes the caller cannot touch.
 
-    hashes = []
-    seen = set()
-    failed = []
-    allowed = _identity_allowed_categories(request)
-    requested_hashes = [
-        stripped
-        for stripped in (str(raw or "").strip() for raw in payload.source_hashes)
-        if stripped
-    ]
-    memberships: dict[str, str] = (
-        _category_store().memberships_for(sorted(set(requested_hashes)))
-        if allowed is not None and requested_hashes
-        else {}
-    )
-    for raw_hash in payload.source_hashes:
-        source_hash = str(raw_hash or "").strip()
+    Returns ``(usable_hashes, failures)``. Fails closed for permission-set
+    identities: a hash whose category is outside the allowlist lands in
+    ``failures`` instead of being silently applied. Raises 400 for an empty
+    list or an oversized batch so a client loop cannot wedge the server.
+    """
+    requested: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_hashes:
+        source_hash = str(raw or "").strip()
         if not source_hash:
-            failed.append({"source_hash": source_hash, "error": "source_hash cannot be empty"})
             continue
         if source_hash in seen:
             continue
         seen.add(source_hash)
-        if allowed is not None:
-            current = memberships.get(source_hash, GENERAL_CATEGORY_KEY)
-            if current not in allowed:
-                failed.append({"source_hash": source_hash, "error": "Category not permitted for this API key."})
-                continue
-        hashes.append(source_hash)
-    if not hashes and not failed:
+        requested.append(source_hash)
+    if not requested:
         raise HTTPException(status_code=400, detail="At least one source hash is required.")
+    if len(requested) > BULK_PDF_MAX_HASHES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Bulk operations are capped at {BULK_PDF_MAX_HASHES} sources per request.",
+        )
+    allowed = _identity_allowed_categories(request)
+    if allowed is None:
+        return requested, []
+    memberships = _category_store().memberships_for(requested)
+    usable: list[str] = []
+    failed: list[dict[str, str]] = []
+    for source_hash in requested:
+        if memberships.get(source_hash, GENERAL_CATEGORY_KEY) not in allowed:
+            failed.append({"source_hash": source_hash, "error": "Category not permitted for this API key."})
+            continue
+        usable.append(source_hash)
+    return usable, failed
 
-    updated = []
-    updates: dict[str, Any] = {"source_group": source_group}
+
+@app.post("/api/pdfs/trust/bulk")
+def update_pdf_trust_bulk(request: Request, payload: BulkDocumentTrustRequest):
+    _require_write_identity(request)
+    raw_group = str(payload.source_group or "").strip().lower()
+    source_group = normalize_source_group(raw_group)
+    review_status = str(payload.review_status or "").strip().lower()
+    group_choices = ", ".join(sorted(group for group in TRUST_SOURCE_GROUPS if group != SOURCE_GROUP_UNGROUPED))
+    if review_status and review_status not in TRUST_REVIEW_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail="review_status must be one of: " + ", ".join(sorted(TRUST_REVIEW_STATUSES)),
+        )
+    if raw_group and source_group not in TRUST_SOURCE_GROUPS:
+        raise HTTPException(status_code=400, detail=f"source_group must be one of: {group_choices}")
+    if source_group == SOURCE_GROUP_UNGROUPED:
+        if not review_status:
+            raise HTTPException(
+                status_code=400,
+                detail=f"source_group must be one of: {group_choices} (or supply review_status).",
+            )
+        # Review-verdict-only update: no group tag to apply.
+        source_group = ""
+
+    hashes, failed = _bulk_scoped_hashes(request, payload.source_hashes)
     reviewed_by = str(payload.reviewed_by or "").strip()
+    if review_status and not reviewed_by:
+        raise HTTPException(
+            status_code=400,
+            detail="reviewed_by is required when setting review_status (record who made the decision).",
+        )
+
+    updates: dict[str, Any] = {}
+    if source_group:
+        updates["source_group"] = source_group
+    if review_status:
+        updates["review_status"] = review_status
     if reviewed_by:
         updates["reviewed_by"] = reviewed_by
     # One registry write + ONE full listing for the response rows. The old
@@ -8494,12 +8807,13 @@ def update_pdf_trust_bulk(request: Request, payload: BulkDocumentTrustRequest):
     # whole corpus listing once per PDF, which made bulk-tagging (and every
     # concurrent /api/pdfs poll behind the trust lock) crawl at scale.
     try:
-        entries = update_documents_trust({source_hash: updates for source_hash in hashes})
+        entries = update_documents_trust({source_hash: dict(updates) for source_hash in hashes})
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     # Enriched: the UI patches the visible rows in place from these payloads
     # (download/quality cells are response-only fields).
     rows_by_hash = _pdf_rows_by_hash(enrich=True)
+    updated = []
     for source_hash in hashes:
         updated.append(
             {
@@ -8795,7 +9109,7 @@ def _sanitize_chat_history(history: list[Any]) -> list[dict[str, str]]:
 
 
 @app.get("/api/index/document_records")
-def index_document_records(request: Request, source_hash: str, offset: int = 0, limit: int = 50):
+def index_document_records(request: Request, source_hash: str, offset: int = 0, limit: int = 50, search: str = ""):
     """One document's index records for document-first Review browsing.
 
     Ordered summary-first, then by chunk order, so expanding a document reads
@@ -8809,20 +9123,42 @@ def index_document_records(request: Request, source_hash: str, offset: int = 0, 
     category_param = request.query_params.get("category") or ""
     db_dir = _resolve_category_db_dir(category_param)
     _require_category_allowed(request, category_param)
+    # Same change signature as the sibling /api/index* endpoints: a document's
+    # records only change when the category index's table/manifest/overrides
+    # do, so the Review expansion poll can short-circuit with a 304.
+    seed = _scoped_signature(
+        _index_content_signature(db_dir),
+        source_hash=source_hash,
+        offset=offset,
+        limit=limit,
+        search=search,
+    )
+    if not_modified := _not_modified_or_etag(request, seed):
+        return not_modified
     store = _index_store(db_dir=db_dir)
     if not store.exists():
         raise HTTPException(status_code=404, detail="Index does not exist.")
     rows = store.records_by_source_hash([source_hash])
     rows.sort(key=_index_sort_key)
+    query = search.strip().lower()
+    if query:
+        rows = [
+            row
+            for row in rows
+            if query in str(row.get("content") or "").lower()
+            or query in str(row.get("title") or "").lower()
+            or query in str(row.get("section_path") or "").lower()
+        ]
     total = len(rows)
     page = rows[offset : offset + limit]
-    return {
+    payload = {
         "source_hash": source_hash,
         "offset": offset,
         "limit": limit,
         "total": total,
         "rows": page,
     }
+    return _etagged_json(request, payload, seed)
 
 
 @app.post("/api/chat/stream")

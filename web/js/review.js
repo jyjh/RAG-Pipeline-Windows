@@ -1,12 +1,32 @@
 // Review tab: index browsing, search, in-place record editing.
 
-import { els, escapeHtml, indexChildCountLabel, indexNodeLabel, indexPageRange, indexParentRow, indexReliabilityLabel, indexRowContent, indexRowsForParent, indexScoreLabel, isAbortError, markIndexDirty, mediaUrlWithToken, numericSetting, patchTableRows, requestJson, setStatus, showToast, stableJsonHash, state, toastError, sourceGroupTitle } from "./core.js";
+import { els, escapeHtml, formatBrowserTimestamp, formatRelativeTimestamp, highlightMatchesHtml, indexChildCountLabel, indexNodeLabel, indexPageRange, indexParentRow, indexReliabilityLabel, indexRowContent, indexRowsForParent, indexScoreLabel, isAbortError, markIndexDirty, mediaUrlWithToken, numericSetting, patchTableRows, requestJson, setStatus, showToast, stableJsonHash, state, toastError, sourceGroupTitle } from "./core.js";
 import { appendAssetPreviewGrid } from "./chat.js";
 import { categoryBadgeHtml } from "./categories.js";
+import { openPdfPreview, statusBadgeHtml } from "./library.js";
+import { syncHashFromState } from "./shell.js";
 
 const INDEX_STREAM_BATCH_SIZE = 250;
 
 const INDEX_CHILD_BATCH_SIZE = 100;
+
+// Vector-search results are returned whole; they are paged client-side.
+const VECTOR_RESULTS_PAGE_SIZE = 20;
+
+// Documents-mode records expand in batches (the server caps one response at
+// 500 rows); "Load more" appends the next batch.
+const DOC_RECORDS_BATCH_SIZE = 500;
+
+function setReviewLoading(loading) {
+  const table = document.getElementById("indexTable");
+  if (table) {
+    table.classList.toggle("table-loading", loading);
+  }
+  if (els.searchButton) {
+    els.searchButton.disabled = loading;
+  }
+}
+
 
 function startIndexLoad() {
   if (state.indexAbortController) {
@@ -70,6 +90,7 @@ async function loadIndex() {
     category: state.indexCategory || "general",
   });
   const url = `/api/index/summaries?${params}`;
+  setReviewLoading(true);
   try {
     const data = await requestJson(url, {
       signal: load.abortController.signal,
@@ -85,6 +106,7 @@ async function loadIndex() {
     state.total = data.total || 0;
     renderIndexRows(data.rows || []);
     state.indexRenderedUrl = url;
+    syncHashFromState(false);
     const start = state.total ? state.offset + 1 : 0;
     const end = Math.min(state.offset + state.limit, state.total);
     els.pageLabel.textContent = `${start}-${end} of ${state.total} summaries`;
@@ -103,6 +125,7 @@ async function loadIndex() {
     handleIndexLoadError(load, error);
   } finally {
     finishIndexLoad(load);
+    setReviewLoading(false);
   }
 }
 
@@ -393,6 +416,26 @@ function renderVectorIndexRows(rows) {
 }
 
 
+let vectorResults = [];
+let vectorResultPage = 0;
+
+function updateVectorPager() {
+  const total = vectorResults.length;
+  const start = total ? vectorResultPage * VECTOR_RESULTS_PAGE_SIZE + 1 : 0;
+  const end = Math.min((vectorResultPage + 1) * VECTOR_RESULTS_PAGE_SIZE, total);
+  els.pageLabel.textContent = `${start}-${end} of ${total} vector result${total === 1 ? "" : "s"}`;
+  els.prevPageButton.disabled = vectorResultPage <= 0;
+  els.nextPageButton.disabled = (vectorResultPage + 1) * VECTOR_RESULTS_PAGE_SIZE >= total;
+}
+
+
+function renderVectorResultPage() {
+  const start = vectorResultPage * VECTOR_RESULTS_PAGE_SIZE;
+  renderVectorIndexRows(vectorResults.slice(start, start + VECTOR_RESULTS_PAGE_SIZE));
+  updateVectorPager();
+}
+
+
 async function runIndexVectorSearch() {
   const query = els.vectorSearchInput.value.trim();
   if (!query) {
@@ -425,10 +468,11 @@ async function runIndexVectorSearch() {
     if (!isActiveIndexLoad(load)) {
       return;
     }
-    const rows = data.rows || [];
-    renderVectorIndexRows(rows);
-    state.total = data.total || rows.length;
-    els.pageLabel.textContent = `${rows.length} vector result${rows.length === 1 ? "" : "s"}`;
+    vectorResults = data.rows || [];
+    vectorResultPage = 0;
+    state.total = data.total || vectorResults.length;
+    renderVectorResultPage();
+    syncHashFromState(false);
     setStatus(
       els.indexStatus,
       `Vector search complete. Relevance floor: ${Number(data.relevance_floor || relevanceFloor).toFixed(2)}`
@@ -475,6 +519,10 @@ function insertIndexRowsAfter(anchor, rows) {
 }
 
 
+// One in-flight children fetch at a time; collapsing a parent (or starting
+// another expansion) cancels the pending request instead of letting it land.
+let childrenAbort = null;
+
 async function loadIndexChildren(parentRow, offset = 0, toggleButton = null) {
   const parentId = parentRow.dataset.recordId;
   const params = new URLSearchParams({
@@ -490,32 +538,45 @@ async function loadIndexChildren(parentRow, offset = 0, toggleButton = null) {
   const anchor = existingRows.length ? existingRows[existingRows.length - 1] : parentRow;
   removeIndexLoadMoreRows(parentId);
 
-  const data = await requestJson(`/api/index/children?${params}`);
-  const rows = data.rows || [];
-  const nodes = rows.map((item) =>
-    createIndexRow(item, {
-      level: item.node_level || 1,
-      parentId,
-      allowToggle: false,
-    })
-  );
-  if (!rows.length && offset === 0) {
-    nodes.push(createIndexEmptyChildRow(parentId));
+  if (childrenAbort) {
+    childrenAbort.abort();
   }
+  const controller = new AbortController();
+  childrenAbort = controller;
+  try {
+    const data = await requestJson(`/api/index/children?${params}`, {
+      signal: controller.signal,
+    });
+    const rows = data.rows || [];
+    const nodes = rows.map((item) =>
+      createIndexRow(item, {
+        level: item.node_level || 1,
+        parentId,
+        allowToggle: false,
+      })
+    );
+    if (!rows.length && offset === 0) {
+      nodes.push(createIndexEmptyChildRow(parentId));
+    }
 
-  const nextOffset = Number(data.offset || 0) + rows.length;
-  if (nextOffset < Number(data.total || 0)) {
-    nodes.push(createIndexLoadMoreRow(parentId, nextOffset, Number(data.total || 0)));
-  }
-  insertIndexRowsAfter(anchor, nodes);
-  // The user may have collapsed the parent while the fetch was in flight;
-  // respect its current state instead of forcing the rows visible.
-  const collapsedWhileLoading = toggleButton && toggleButton.getAttribute("aria-expanded") === "false";
-  if (collapsedWhileLoading) {
-    setIndexChildrenVisible(parentId, false);
-  }
-  if (toggleButton && !collapsedWhileLoading) {
-    setIndexToggle(toggleButton, true);
+    const nextOffset = Number(data.offset || 0) + rows.length;
+    if (nextOffset < Number(data.total || 0)) {
+      nodes.push(createIndexLoadMoreRow(parentId, nextOffset, Number(data.total || 0)));
+    }
+    insertIndexRowsAfter(anchor, nodes);
+    // The user may have collapsed the parent while the fetch was in flight;
+    // respect its current state instead of forcing the rows visible.
+    const collapsedWhileLoading = toggleButton && toggleButton.getAttribute("aria-expanded") === "false";
+    if (collapsedWhileLoading) {
+      setIndexChildrenVisible(parentId, false);
+    }
+    if (toggleButton && !collapsedWhileLoading) {
+      setIndexToggle(toggleButton, true);
+    }
+  } finally {
+    if (childrenAbort === controller) {
+      childrenAbort = null;
+    }
   }
 }
 
@@ -524,6 +585,9 @@ async function toggleIndexChildren(parentRow, button) {
   const parentId = parentRow.dataset.recordId;
   const expanded = button.getAttribute("aria-expanded") === "true";
   if (expanded) {
+    if (childrenAbort) {
+      childrenAbort.abort();
+    }
     setIndexChildrenVisible(parentId, false);
     setIndexToggle(button, false);
     return;
@@ -543,7 +607,10 @@ async function toggleIndexChildren(parentRow, button) {
   try {
     await loadIndexChildren(parentRow, 0, button);
   } catch (error) {
-    setStatus(els.indexStatus, error.message, true);
+    if (!isAbortError(error)) {
+      setIndexToggle(button, false);
+      setStatus(els.indexStatus, error.message, true);
+    }
   } finally {
     button.disabled = false;
   }
@@ -561,7 +628,9 @@ async function loadMoreIndexChildren(button) {
   try {
     await loadIndexChildren(parentRow, Number(button.dataset.nextOffset || 0));
   } catch (error) {
-    setStatus(els.indexStatus, error.message, true);
+    if (!isAbortError(error)) {
+      setStatus(els.indexStatus, error.message, true);
+    }
   } finally {
     button.disabled = false;
   }
@@ -634,19 +703,48 @@ export {
 // -- document-first browsing --------------------------------------------------
 // At corpus scale the flat chunk list is unwieldy. Documents mode lists one
 // row per source document (from /api/pdfs, which already carries chunk
-// counts); expanding fetches that document's records and renders them with
-// the same inline editor as chunk mode.
+// counts) with real pagination; expanding fetches that document's records in
+// batches and renders them with the same inline editor as chunk mode. The
+// search toolbar stays visible in both modes: in Documents mode it searches
+// filenames/hashes instead of chunk content.
 
 export function reviewViewMode() {
   return state.reviewViewMode || "chunks";
+}
+
+function docsElements() {
+  return {
+    body: document.getElementById("docsBody"),
+    label: document.getElementById("docsPageLabel"),
+    prev: els.prevDocsPageButton,
+    next: els.nextDocsPageButton,
+  };
+}
+
+function setDocsBusy(busy) {
+  if (els.docsTable) {
+    els.docsTable.classList.toggle("table-loading", busy);
+  }
+  for (const control of [els.prevDocsPageButton, els.nextDocsPageButton, els.docsPageSizeSelect]) {
+    if (control) {
+      control.disabled = busy;
+    }
+  }
 }
 
 export function setReviewViewMode(mode) {
   state.reviewViewMode = mode === "documents" ? "documents" : "chunks";
   document.getElementById("reviewViewChunks").classList.toggle("active", state.reviewViewMode === "chunks");
   document.getElementById("reviewViewDocuments").classList.toggle("active", state.reviewViewMode === "documents");
-  document.getElementById("reviewSearchToolbar").hidden = state.reviewViewMode !== "chunks";
+  // The search toolbar serves both modes (chunk content vs document names);
+  // only the vector-search diagnostics are chunks-only. The category picker
+  // selects an INDEX, so it is hidden in Documents mode: that list spans all
+  // categories and each document's records resolve their own category index.
   document.getElementById("reviewVectorToolbar").hidden = state.reviewViewMode !== "chunks";
+  const categoryLabel = document.getElementById("indexCategoryLabel");
+  if (categoryLabel) {
+    categoryLabel.hidden = state.reviewViewMode !== "chunks";
+  }
   document.getElementById("docsTable").hidden = state.reviewViewMode !== "documents";
   document.getElementById("indexTable").hidden = state.reviewViewMode !== "chunks";
   document.getElementById("indexStatus").hidden = state.reviewViewMode !== "chunks";
@@ -654,11 +752,124 @@ export function setReviewViewMode(mode) {
   if (docsPager) {
     docsPager.hidden = state.reviewViewMode !== "documents";
   }
+  if (els.searchInput) {
+    els.searchInput.placeholder = state.reviewViewMode === "documents"
+      ? "Search documents by name or hash"
+      : "Search indexed content";
+  }
+  // One shared search box serves both views: switching modes re-runs the
+  // query that is currently in the box against the new target (chunk content
+  // vs document names), so neither view ever shows another mode's stale hits.
   if (state.reviewViewMode === "documents") {
     abortIndexLoad();
+    state.docsSearch = els.searchInput ? els.searchInput.value.trim() : "";
+    state.docsOffset = 0;
     refreshDocumentList({ force: true });
-  } else if (state.indexDirty) {
+  } else {
+    state.search = els.searchInput ? els.searchInput.value.trim() : "";
+    state.offset = 0;
     loadIndex();
+  }
+}
+
+// Toolbar dispatch: the shared search box / pager / rows-select behave
+// differently per view, so app.js handlers call these instead of loadIndex.
+
+export function applyReviewSearch() {
+  const query = els.searchInput ? els.searchInput.value.trim() : "";
+  if (reviewViewMode() === "documents") {
+    state.docsSearch = query;
+    state.docsOffset = 0;
+    refreshDocumentList({ force: true });
+    return;
+  }
+  state.search = query;
+  state.offset = 0;
+  loadIndex();
+}
+
+export function shiftReviewPage(delta) {
+  if (reviewViewMode() === "documents") {
+    const next = state.docsOffset + delta * state.docsLimit;
+    if (next < 0 || (state.docsLimit > 0 && delta > 0 && next >= state.docsTotal)) {
+      return;
+    }
+    state.docsOffset = Math.max(0, next);
+    refreshDocumentList({ force: true });
+    return;
+  }
+  if (state.indexMode === "vector") {
+    const maxPage = Math.max(0, Math.ceil(vectorResults.length / VECTOR_RESULTS_PAGE_SIZE) - 1);
+    vectorResultPage = Math.min(maxPage, Math.max(0, vectorResultPage + delta));
+    renderVectorResultPage();
+    return;
+  }
+  const next = state.offset + delta * state.limit;
+  if (next < 0 || (state.limit > 0 && delta > 0 && next >= state.total)) {
+    return;
+  }
+  state.offset = Math.max(0, next);
+  loadIndex();
+}
+
+export function setReviewPageSize(value) {
+  if (reviewViewMode() === "documents") {
+    state.docsPageSize = value;
+    state.docsOffset = 0;
+    refreshDocumentList({ force: true });
+    return;
+  }
+  state.indexPageSize = value;
+  state.offset = 0;
+  loadIndex();
+}
+
+export function setReviewCategory(value) {
+  state.indexCategory = value || "general";
+  state.offset = 0;
+  state.docsOffset = 0;
+  if (reviewViewMode() === "documents") {
+    refreshDocumentList({ force: true });
+  } else {
+    loadIndex();
+  }
+}
+
+// Chat/preview cross-links land here: switch to Documents mode pre-filtered
+// to one source hash and expand its record list.
+export async function openReviewForDocument(sourceHash) {
+  const hash = String(sourceHash || "").trim();
+  if (!hash) {
+    return;
+  }
+  state.docsSearch = hash;
+  state.docsOffset = 0;
+  if (els.searchInput) {
+    els.searchInput.value = hash;
+  }
+  if (reviewViewMode() !== "documents") {
+    // Triggers the (unawaited) refresh; expandDocumentRow polls for the row.
+    setReviewViewMode("documents");
+  }
+  await expandDocumentRow(hash);
+}
+
+async function expandDocumentRow(sourceHash) {
+  const body = document.getElementById("docsBody");
+  if (!body) {
+    return;
+  }
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const row = body.querySelector(`tr.doc-row[data-source-hash="${CSS.escape(sourceHash)}"]`);
+    if (row) {
+      const toggle = row.querySelector('[data-action="toggle-doc"]');
+      if (toggle && toggle.getAttribute("aria-expanded") !== "true") {
+        await toggleDocumentRecords(row, toggle);
+      }
+      row.scrollIntoView({ block: "center" });
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
   }
 }
 
@@ -668,7 +879,7 @@ let documentsAbort = null;
 let documentsLoadToken = 0;
 
 export async function refreshDocumentList(options = {}) {
-  const body = document.getElementById("docsBody");
+  const { body } = docsElements();
   if (!body) {
     return;
   }
@@ -680,35 +891,71 @@ export async function refreshDocumentList(options = {}) {
   }
   documentsAbort = new AbortController();
   const load = { controller: documentsAbort, token: ++documentsLoadToken };
-  body.innerHTML = '<tr><td colspan="4" class="library-empty-cell">Loading documents…</td></tr>';
+  const isAll = state.docsPageSize === "all";
+  state.docsLimit = isAll ? 0 : (Number(state.docsPageSize) || 25);
+  body.innerHTML = '<tr><td colspan="5" class="library-empty-cell">Loading documents…</td></tr>';
+  setDocsBusy(true);
   try {
-    const data = await requestJson("/api/pdfs?offset=0&limit=500&sort=filename", {
+    const params = new URLSearchParams({
+      offset: String(state.docsOffset),
+      limit: String(state.docsLimit),
+      search: state.docsSearch || "",
+      // Documents mode lists the whole library; each document's records
+      // resolve their own category index on expansion.
+      category: "all",
+      sort: "filename",
+    });
+    const data = await requestJson(`/api/pdfs?${params}`, {
       signal: documentsAbort.signal,
     });
     if (documentsLoadToken !== load.token || documentsAbort !== load.controller) {
       return; // superseded by a newer load
     }
-    renderDocumentList(data.pdfs || [], Number(data.total || 0));
+    const total = Number(data.total || 0);
+    if (!isAll && state.docsOffset >= total && state.docsOffset > 0) {
+      state.docsOffset = Math.max(0, Math.floor((total - 1) / state.docsLimit) * state.docsLimit);
+      return refreshDocumentList({ force: true });
+    }
+    renderDocumentList(data.pdfs || [], total);
+    syncHashFromState(false);
   } catch (error) {
     if (!isAbortError(error)) {
       if (documentsLoadToken !== load.token || documentsAbort !== load.controller) {
         return;
       }
-      body.innerHTML = `<tr><td colspan="4" class="library-empty-cell">${escapeHtml(error.message)}</td></tr>`;
+      body.innerHTML = `<tr><td colspan="5" class="library-empty-cell">${escapeHtml(error.message)}</td></tr>`;
+    }
+  } finally {
+    if (documentsLoadToken === load.token) {
+      setDocsBusy(false);
     }
   }
 }
 
 function renderDocumentList(docs, total) {
-  const body = document.getElementById("docsBody");
+  const { body, label, prev, next } = docsElements();
   body.innerHTML = "";
-  if (!docs.length) {
-    body.innerHTML = '<tr><td colspan="4" class="library-empty-cell">No documents yet.</td></tr>';
-    return;
-  }
-  const label = document.getElementById("docsPageLabel");
+  const isAll = state.docsPageSize === "all";
+  const start = total ? state.docsOffset + 1 : 0;
+  const end = Math.min(state.docsOffset + (isAll ? total : state.docsLimit), total);
   if (label) {
-    label.textContent = `${docs.length} of ${total.toLocaleString()} documents`;
+    label.textContent = isAll
+      ? `All ${docs.length} of ${total.toLocaleString()} documents`
+      : `${start}-${end} of ${total.toLocaleString()} documents`;
+  }
+  if (prev) {
+    prev.disabled = state.docsOffset <= 0;
+  }
+  if (next) {
+    next.disabled = !isAll && state.docsOffset + state.docsLimit >= total;
+  }
+  if (!docs.length) {
+    body.innerHTML = `<tr><td colspan="5" class="library-empty-cell">${
+      state.docsSearch
+        ? `No documents match “${escapeHtml(state.docsSearch)}”.`
+        : "No documents yet — ingest some sources first."
+    }</td></tr>`;
+    return;
   }
   for (const doc of docs) {
     const row = document.createElement("tr");
@@ -719,81 +966,194 @@ function renderDocumentList(docs, total) {
     // every document living in a split-database category.
     row.dataset.docCategory = String(doc.category || "general");
     const chunks = Number(doc.quality?.chunk_count || 0);
-    const status = String(doc.status || "");
     const group = String(doc.trust?.source_group || "ungrouped");
     const category = String(doc.category || "general");
+    const sourceHash = escapeHtml(doc.hash || "");
     row.innerHTML = `
       <td class="doc-expand-cell">
         <button type="button" class="tree-toggle" data-action="toggle-doc" aria-expanded="false" title="Show this document's indexed records">+</button>
       </td>
       <td class="doc-title-cell">
-        <strong>${escapeHtml(doc.filename || doc.hash)}</strong>
+        <strong>${highlightMatchesHtml(doc.filename || doc.hash, state.docsSearch)}</strong>
         <span class="index-node-meta">${escapeHtml(chunks ? chunks + " chunks" : "")}</span>
+        <div class="doc-row-actions">
+          <button type="button" data-doc-action="preview" data-doc-hash="${sourceHash}" data-has-pdf="${doc.can_download ? "1" : "0"}"${doc.can_download || doc.markdown_available ? "" : " disabled"}>Preview</button>
+          <button type="button" data-doc-action="ask" data-doc-name="${escapeHtml(doc.filename || "")}" title="Start a question about this document in the Ask tab">Ask…</button>
+          <button type="button" data-doc-action="open-library" data-doc-hash="${sourceHash}" title="Open the Library tab filtered to this document">Library…</button>
+        </div>
       </td>
-      <td>${escapeHtml(status)}</td>
+      <td>${statusBadgeHtml(doc.status)}</td>
       <td>
         <span class="source-group-badge group-${escapeHtml(group)}">${escapeHtml(sourceGroupTitle(group))}</span>
         ${categoryBadgeHtml(category, { interactive: false })}
       </td>
+      <td><span class="pdf-updated" title="${escapeHtml(formatBrowserTimestamp(doc.updated_at))}">${escapeHtml(formatRelativeTimestamp(doc.updated_at) || "—")}</span></td>
     `;
     body.appendChild(row);
   }
 }
 
-async function toggleDocumentRecords(row, button) {
+async function toggleDocumentRecords(row, button, offset = 0) {
   const sourceHash = row.dataset.sourceHash || "";
   if (!sourceHash) {
     return;
   }
-  const existing = row.nextElementSibling;
-  if (existing && existing.classList.contains("doc-records-row")) {
-    existing.remove();
-    button.textContent = "+";
-    button.setAttribute("aria-expanded", "false");
-    return;
+  if (offset === 0) {
+    const existing = row.nextElementSibling;
+    if (existing && existing.classList.contains("doc-records-row")) {
+      existing.remove();
+      button.textContent = "+";
+      button.setAttribute("aria-expanded", "false");
+      return;
+    }
   }
   button.textContent = "−";
   button.setAttribute("aria-expanded", "true");
-  const recordsRow = document.createElement("tr");
-  recordsRow.className = "doc-records-row";
-  const cell = document.createElement("td");
-  cell.colSpan = 4;
-  cell.innerHTML = '<p class="hint" style="margin:6px 12px">Loading records…</p>';
-  recordsRow.appendChild(cell);
-  row.after(recordsRow);
+  let recordsRow = offset === 0 ? null : findDocRecordsRow(row);
+  if (!recordsRow) {
+    recordsRow = document.createElement("tr");
+    recordsRow.className = "doc-records-row";
+    const cell = document.createElement("td");
+    cell.colSpan = 5;
+    cell.innerHTML = '<p class="hint" style="margin:6px 12px">Loading records…</p>';
+    recordsRow.appendChild(cell);
+    row.after(recordsRow);
+  }
+  const cell = recordsRow.querySelector("td");
+  const category = encodeURIComponent(row.dataset.docCategory || "general");
   try {
     const data = await requestJson(
       `/api/index/document_records?source_hash=${encodeURIComponent(sourceHash)}` +
-        `&category=${encodeURIComponent(row.dataset.docCategory || "general")}` +
-        `&limit=200`,
+        `&category=${category}` +
+        `&offset=${offset}` +
+        `&limit=${DOC_RECORDS_BATCH_SIZE}`,
     );
-    cell.innerHTML = "";
-    const table = document.createElement("table");
-    table.className = "data-table doc-records-table";
-    const tbody = document.createElement("tbody");
+    if (offset === 0) {
+      cell.innerHTML = "";
+      const toolbar = document.createElement("div");
+      toolbar.className = "doc-records-toolbar";
+      toolbar.innerHTML = `
+        <input type="search" class="doc-records-filter" placeholder="Filter loaded records…" aria-label="Filter this document's loaded records" />
+        <span class="doc-records-filter-count"></span>
+      `;
+      cell.appendChild(toolbar);
+    } else {
+      const loadMore = cell.querySelector(".doc-records-load-more");
+      if (loadMore) {
+        loadMore.remove();
+      }
+    }
+    const table = cell.querySelector("table.doc-records-table") || document.createElement("table");
+    if (!table.parentNode) {
+      table.className = "data-table doc-records-table";
+      const tbody = document.createElement("tbody");
+      table.appendChild(tbody);
+      cell.appendChild(table);
+    }
+    const tbody = table.querySelector("tbody");
     for (const item of data.rows || []) {
       const recordRow = createIndexRow(item, { allowToggle: false });
       // Hide the expand (children) cell content — document mode shows a flat
       // record list per document.
       tbody.appendChild(recordRow);
     }
-    table.appendChild(tbody);
-    cell.appendChild(table);
-    if (!(data.rows || []).length) {
+    if (!(tbody.children.length)) {
       cell.innerHTML = '<p class="hint" style="margin:6px 12px">No index records for this document.</p>';
-    } else if (Number(data.total || 0) > (data.rows || []).length) {
-      const more = document.createElement("p");
-      more.className = "hint";
-      more.style.margin = "6px 12px";
-      more.textContent = `Showing ${(data.rows || []).length} of ${Number(data.total).toLocaleString()} records.`;
-      cell.appendChild(more);
+    } else {
+      const total = Number(data.total || 0);
+      const loaded = tbody.children.length;
+      if (loaded < total) {
+        const more = document.createElement("p");
+        more.className = "hint doc-records-load-more";
+        more.style.margin = "6px 12px";
+        more.innerHTML = `Showing ${loaded.toLocaleString()} of ${total.toLocaleString()} records. <button type="button" data-action="load-more-doc-records" data-next-offset="${loaded}">Load more</button>`;
+        cell.appendChild(more);
+      } else if (total > DOC_RECORDS_BATCH_SIZE) {
+        const done = cell.querySelector(".doc-records-load-more");
+        if (!done) {
+          const note = document.createElement("p");
+          note.className = "hint doc-records-load-more";
+          note.style.margin = "6px 12px";
+          note.textContent = `All ${total.toLocaleString()} records shown.`;
+          cell.appendChild(note);
+        }
+      }
+      // A "Load more" batch must respect the filter already typed above.
+      applyDocRecordsFilter(cell);
     }
   } catch (error) {
+    if (isAbortError(error)) {
+      return;
+    }
     cell.innerHTML = `<p class="hint" style="margin:6px 12px">${escapeHtml(error.message)}</p>`;
   }
 }
 
+function findDocRecordsRow(row) {
+  const existing = row.nextElementSibling;
+  return existing && existing.classList.contains("doc-records-row") ? existing : null;
+}
+
+
+// Client-side filter over the records already loaded for one document (the
+// "Load more" batches respect it too: new rows are filtered as they land).
+function applyDocRecordsFilter(cell) {
+  const filterInput = cell.querySelector(".doc-records-filter");
+  const table = cell.querySelector("table.doc-records-table");
+  if (!filterInput || !table) {
+    return;
+  }
+  const query = filterInput.value.trim().toLowerCase();
+  let shown = 0;
+  const rows = table.querySelectorAll("tbody tr");
+  for (const row of rows) {
+    const match = !query || row.textContent.toLowerCase().includes(query);
+    row.hidden = !match;
+    if (match) {
+      shown += 1;
+    }
+  }
+  const countLabel = cell.querySelector(".doc-records-filter-count");
+  if (countLabel) {
+    countLabel.textContent = query ? `${shown} of ${rows.length} loaded records match` : "";
+  }
+}
+
+
+export function handleDocumentRecordsFilter(event) {
+  const input = event.target.closest(".doc-records-filter");
+  if (!input) {
+    return;
+  }
+  const cell = input.closest("td");
+  if (cell) {
+    applyDocRecordsFilter(cell);
+  }
+}
+
 export async function handleDocumentListClick(event) {
+  const docButton = event.target.closest("[data-doc-action]");
+  if (docButton) {
+    const row = docButton.closest("tr.doc-row");
+    const hash = docButton.dataset.docHash || (row ? row.dataset.sourceHash : "");
+    if (docButton.dataset.docAction === "preview" && hash) {
+      const filename = row?.querySelector("strong")?.textContent || hash.slice(0, 12);
+      openPdfPreview(hash, filename, { preferText: docButton.dataset.hasPdf !== "1" });
+    }
+    // "open-library" is handled in app.js (cross-tab navigation lives there).
+    return;
+  }
+  const loadMoreButton = event.target.closest('[data-action="load-more-doc-records"]');
+  if (loadMoreButton) {
+    const recordsRow = loadMoreButton.closest("tr.doc-records-row");
+    const docRow = recordsRow ? recordsRow.previousElementSibling : null;
+    if (docRow && docRow.classList.contains("doc-row")) {
+      const toggle = docRow.querySelector('[data-action="toggle-doc"]');
+      loadMoreButton.disabled = true;
+      await toggleDocumentRecords(docRow, toggle, Number(loadMoreButton.dataset.nextOffset || 0));
+    }
+    return;
+  }
   const toggle = event.target.closest('[data-action="toggle-doc"]');
   if (!toggle) {
     return;

@@ -316,7 +316,9 @@ def test_question_templates_dialog_fills_composer(page):
     assert page.locator("#templatesOverlay").is_hidden(), "dialog closes on insert"
     # The chat tab is the ask surface; it must be front and the composer focused.
     assert page.locator("#chat.panel").is_visible()
-    assert page.evaluate("() => document.activeElement && document.activeElement.id") == "questionInput"
+    # Focus is handed to the composer from a timer (after the dialog's focus
+    # restore), so wait for it instead of asserting synchronously.
+    page.wait_for_function("() => document.activeElement && document.activeElement.id === 'questionInput'")
 
 
 def test_template_new_and_delete_roundtrip(page):
@@ -457,3 +459,202 @@ def test_ask_about_selection_quotes_excerpt_into_composer(page):
     assert page.locator("#askSelectionPill").is_hidden()
     # The selection is quoted; the caret sits at the end ready for the question.
     page.wait_for_function("() => document.activeElement && document.activeElement.id === 'questionInput'")
+
+
+# ---------------------------------------------------------------------------
+# Documents tab: job status filter, When column, and search highlighting.
+# ---------------------------------------------------------------------------
+
+
+def _minutes_ago(minutes: int) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+
+
+def _stub_jobs(page, jobs) -> dict:
+    """Fulfill /api/jobs, honoring the status filter like the real server."""
+    captured = {"url": ""}
+
+    def fulfill(route):
+        captured["url"] = route.request.url
+        from urllib.parse import parse_qs, urlparse
+
+        status = parse_qs(urlparse(captured["url"]).query).get("status", ["all"])[0]
+        active = {"queued", "running", "paused_for_queries"}
+        if status == "active":
+            rows = [job for job in jobs if job.get("status") in active]
+        elif status and status != "all":
+            rows = [job for job in jobs if job.get("status") == status]
+        else:
+            rows = jobs
+        route.fulfill(
+            content_type="application/json",
+            json={"jobs": rows, "total": len(rows), "offset": 0, "limit": 10, "active_count": 1},
+        )
+
+    page.route(re.compile(r"/api/jobs\?"), fulfill)
+    return captured
+
+
+def test_jobs_status_filter_when_column_and_highlighting(page):
+    jobs = [
+        {
+            "id": "job-done-1",
+            "status": "done",
+            "phase": "done",
+            "filenames": ["Brake disc notes.pdf"],
+            "created_at": _minutes_ago(90),
+            "started_at": _minutes_ago(89),
+            "finished_at": _minutes_ago(5),
+        },
+        {
+            "id": "job-failed-1",
+            "status": "failed",
+            "phase": "ingesting",
+            "error": "boom",
+            "filenames": ["Aero map.pdf"],
+            "created_at": _minutes_ago(30),
+            "started_at": _minutes_ago(29),
+            "finished_at": _minutes_ago(20),
+        },
+    ]
+    captured = _stub_jobs(page, jobs)
+    activate_tab(page, "upload")
+
+    # "When" column renders relative times anchored at the finished timestamp.
+    when = page.locator("#jobsBody .job-when").first
+    when.wait_for(state="visible")
+    assert "5m ago" in when.inner_text()
+    assert "Finished" in (when.get_attribute("title") or "")
+
+    # The status filter reaches the API and narrows the table client-side.
+    page.locator("#jobsStatusFilterSelect").select_option("failed")
+    page.wait_for_timeout(400)
+    assert "status=failed" in captured["url"], "the filter must be sent as a query param"
+    row_ids = page.locator("#jobsBody tr").evaluate_all("rows => rows.map(r => r.textContent)")
+    assert len(row_ids) == 1
+    assert "job-fail" in row_ids[0], "the table cell shows the job id truncated to 8 chars"
+    assert "Aero map.pdf" in row_ids[0]
+
+    # Back to All, a filename search marks WHY each row matched.
+    page.locator("#jobsStatusFilterSelect").select_option("all")
+    page.wait_for_timeout(400)
+    page.locator("#jobSearchInput").fill("brake")
+    page.locator("#jobSearchButton").click()
+    page.wait_for_timeout(400)
+    marks = page.locator("#jobsBody mark.search-match")
+    assert marks.count() == 1
+    assert "Brake" in marks.first.inner_text()
+
+
+def test_library_search_highlights_matches(page):
+    _stub_pdfs(
+        page,
+        [
+            _pdf_row("a" * 64, "Brake disc design.pdf", "general"),
+            _pdf_row("b" * 64, "Aero notes.pdf", "general"),
+        ],
+    )
+    activate_tab(page, "library")
+    page.wait_for_selector("#pdfsBody tr[data-patch-key]")
+
+    # Search-as-you-type is debounced at 300ms; wait past it for the re-render.
+    page.locator("#pdfSearchInput").fill("brake")
+    page.wait_for_timeout(600)
+
+    marks = page.locator("#pdfsBody mark.search-match")
+    assert marks.count() == 1, "only the matching filename is marked"
+    assert "Brake" in marks.first.inner_text()
+    # The non-matching row carries no marks.
+    assert page.locator("#pdfsBody tr", has_text="Aero notes.pdf").locator("mark.search-match").count() == 0
+
+
+# ---------------------------------------------------------------------------
+# "Ask about this document": Library preview and Review documents rows prime
+# the Ask composer with a scaffold that names the document.
+# ---------------------------------------------------------------------------
+
+
+def test_ask_about_this_document_from_preview(page):
+    row = dict(_pdf_row("c" * 64, "Suspension setup guide.pdf", "general"))
+    row["can_download"] = True
+    _stub_pdfs(page, [row])
+    page.route(
+        re.compile(r"/api/pdfs/.+/view"),
+        lambda route: route.fulfill(content_type="application/pdf", body=b"%PDF-1.4\n"),
+    )
+    activate_tab(page, "library")
+    page.wait_for_selector("#pdfsBody tr[data-patch-key]")
+    page.locator("[data-pdf-action='preview']").first.click()
+    page.locator("#pdfPreviewOverlay").wait_for(state="visible")
+
+    page.locator("#pdfPreviewAskButton").click()
+
+    assert page.locator("#pdfPreviewOverlay").is_hidden(), "preview closes on ask"
+    assert page.locator("#chat.panel").is_visible()
+    value = page.locator("#questionInput").input_value()
+    assert value.startswith("What does")
+    assert "Suspension setup guide.pdf" in value
+    page.wait_for_function("() => document.activeElement && document.activeElement.id === 'questionInput'")
+
+
+def test_ask_about_document_from_review_docs_row(page):
+    _stub_pdfs(page, [_pdf_row("d" * 64, "Cooling system sizing.pdf", "general")])
+    activate_tab(page, "index")
+    page.locator("#reviewViewDocuments").click()
+    page.locator("#docsBody tr.doc-row").first.wait_for(state="visible")
+
+    page.locator("#docsBody [data-doc-action='ask']").first.click()
+
+    assert page.locator("#chat.panel").is_visible()
+    value = page.locator("#questionInput").input_value()
+    assert "Cooling system sizing.pdf" in value
+    page.wait_for_function("() => document.activeElement && document.activeElement.id === 'questionInput'")
+
+
+def test_switching_chat_while_streaming_shows_toast(page):
+    payload = {
+        "activeChatId": "chat-a",
+        "chats": [
+            {
+                "id": "chat-a",
+                "title": "Streaming chat",
+                "createdAt": "2026-08-31T00:00:00Z",
+                "updatedAt": "2026-08-31T00:00:00Z",
+                "messages": [{"role": "user", "text": "seeding"}],
+            },
+            {
+                "id": "chat-b",
+                "title": "Other chat",
+                "createdAt": "2026-08-31T00:00:00Z",
+                "updatedAt": "2026-08-31T00:00:00Z",
+                "messages": [],
+            },
+        ],
+    }
+    page.evaluate("p => localStorage.setItem('rag.chatHistory.v1', JSON.stringify(p))", payload)
+    page.reload()
+    page.wait_for_load_state("domcontentloaded")
+    page.wait_for_timeout(400)
+    # Simulate an in-flight answer; the switch must explain itself, not no-op.
+    page.evaluate(
+        """
+        async () => {
+          const core = await import('/static/js/core.js');
+          core.state.streamingChatId = core.state.activeChatId;
+        }
+        """
+    )
+    page.locator(".saved-chat-title", has_text="Other chat").click()
+    toast = page.locator("#toastStack .toast-info", has_text="Wait for the current answer")
+    toast.wait_for(state="visible")
+    # The switch itself was refused.
+    assert page.evaluate(
+        """
+        async () => {
+          const core = await import('/static/js/core.js');
+          return core.state.activeChatId;
+        }
+        """
+    ) == "chat-a"

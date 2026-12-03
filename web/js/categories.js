@@ -124,6 +124,9 @@ function renderCategoryControls() {
   // Repopulation can change the upload target (e.g. a deleted category
   // falling back to General); keep the drop-zone label honest.
   updateSelectedFilesLabel();
+  // Rebuilt selects lose any "(n)" facet suffixes the Library had applied;
+  // let it re-apply its last counts without waiting for the next poll.
+  window.dispatchEvent(new CustomEvent("categories:rendered"));
 }
 
 

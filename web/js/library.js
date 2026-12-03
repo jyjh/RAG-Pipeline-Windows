@@ -1,10 +1,10 @@
 // Library tab: PDF trust/review table, facets, preview modal, auto-tag.
 
-import { REVIEWER_NAME_COOKIE, SOURCE_GROUP_LABELS, chooseSourceGroup, confirmAction, els, escapeHtml, inlineNotePrompt, formatBrowserTimestamp, getCookie, markIndexDirty, mediaUrlWithToken, patchTableRows, promptText, requestJson, setCookie, setStatus, showToast, sourceGroupTitle, sourceGroupWeight, sourceTypeTitle, stableJsonHash, state, toastError, updatePageControls, visibleUntaggedRowCheckboxes, renderMarkdown } from "./core.js";
+import { REVIEWER_NAME_COOKIE, SOURCE_GROUP_LABELS, chooseSourceGroup, confirmAction, copyTextToClipboard, debounce, els, escapeHtml, formatRelativeTimestamp, highlightMatchesHtml, inlineNotePrompt, formatBrowserTimestamp, getCookie, markIndexDirty, mediaUrlWithToken, patchTableRows, promptText, requestJson, setCookie, setStatus, showToast, sourceGroupTitle, sourceGroupWeight, sourceTypeTitle, stableJsonHash, state, toastError, updatePageControls, visibleRowCheckboxes, renderMarkdown } from "./core.js";
 import { _populateCategorySelect, categoryBadgeHtml } from "./categories.js";
 import { refreshJobs } from "./status.js";
 import { extractPdfsFromZip, isZipFile } from "./upload.js";
-import { WALKTHROUGH_FAKE_PDF_HASH, highlightWalkthroughTarget, walkthroughSteps } from "./shell.js";
+import { WALKTHROUGH_FAKE_PDF_HASH, highlightWalkthroughTarget, walkthroughSteps, syncHashFromState } from "./shell.js";
 
 function normalizeReviewerName(value) {
   return String(value || "").trim().replace(/\s+/g, " ").slice(0, 80);
@@ -103,7 +103,7 @@ function togglePdfSelection(hash, checked) {
 
 function clearPdfSelection() {
   state.selectedPdfHashes.clear();
-  visibleUntaggedRowCheckboxes().forEach((checkbox) => {
+  visibleRowCheckboxes().forEach((checkbox) => {
     checkbox.checked = false;
     const row = checkbox.closest("tr");
     if (row) {
@@ -120,12 +120,24 @@ function syncPdfSelectAllState() {
   if (!headerCheckbox) {
     return;
   }
-  const checkboxes = visibleUntaggedRowCheckboxes();
+  const checkboxes = visibleRowCheckboxes();
   const total = checkboxes.length;
   const checked = checkboxes.filter((checkbox) => checkbox.checked).length;
   headerCheckbox.checked = total > 0 && checked === total;
   headerCheckbox.indeterminate = checked > 0 && checked < total;
 }
+
+
+// Buttons that act on the selection; each is disabled while nothing is picked.
+const BULK_ACTION_BUTTONS = [
+  "pdfBulkApproveButton",
+  "pdfBulkRejectButton",
+  "pdfBulkTagButton",
+  "pdfBulkMoveButton",
+  "pdfBulkReindexButton",
+  "pdfBulkRerunButton",
+  "pdfBulkDeleteButton",
+];
 
 
 function updatePdfBulkBar() {
@@ -138,21 +150,20 @@ function updatePdfBulkBar() {
   if (label) {
     label.textContent = `${count} selected`;
   }
-  if (els.pdfBulkTagButton) {
-    els.pdfBulkTagButton.disabled = count === 0;
+  for (const id of BULK_ACTION_BUTTONS) {
+    const button = els[id];
+    if (button) {
+      button.disabled = count === 0;
+    }
   }
 }
 
 
 function syncPdfSelectionAfterRender() {
-  const checkboxes = visibleUntaggedRowCheckboxes();
-  const liveHashes = new Set(checkboxes.map((checkbox) => checkbox.dataset.pdfSelect || ""));
-  for (const hash of Array.from(state.selectedPdfHashes)) {
-    if (!liveHashes.has(hash)) {
-      state.selectedPdfHashes.delete(hash);
-    }
-  }
-  for (const checkbox of checkboxes) {
+  // Selection is persistent across pages: the Set keeps every checked hash so
+  // multi-page selections (and "Select all matching") survive pagination. The
+  // bulk bar count keeps the total visible.
+  for (const checkbox of visibleRowCheckboxes()) {
     const hash = checkbox.dataset.pdfSelect || "";
     const checked = state.selectedPdfHashes.has(hash);
     checkbox.checked = checked;
@@ -217,8 +228,28 @@ const AUTO_TAG_POLL_INTERVAL_MS = 3000;
 const AUTO_TAG_POLL_MAX_MS = 2 * 60 * 60 * 1000;
 
 
+function setAutoTagProgress({ visible, text = "", fraction = null }) {
+  const wrap = els.pdfAutoTagProgress;
+  if (!wrap) {
+    return;
+  }
+  wrap.hidden = !visible;
+  if (els.pdfAutoTagProgressText) {
+    els.pdfAutoTagProgressText.textContent = text;
+  }
+  if (els.pdfAutoTagProgressBar) {
+    const pct = fraction === null || !Number.isFinite(fraction)
+      ? null
+      : Math.max(0, Math.min(100, Math.round(fraction * 100)));
+    els.pdfAutoTagProgressBar.style.width = pct === null ? "0%" : `${pct}%`;
+    els.pdfAutoTagProgressBar.classList.toggle("indeterminate", pct === null);
+  }
+}
+
+
 async function pollAutoTagRun(queuedCount) {
   const deadline = Date.now() + AUTO_TAG_POLL_MAX_MS;
+  setAutoTagProgress({ visible: true, text: "0 tagged", fraction: 0 });
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, AUTO_TAG_POLL_INTERVAL_MS));
     let status;
@@ -231,6 +262,11 @@ async function pollAutoTagRun(queuedCount) {
       return status || null;
     }
     const tagged = Number(status.tagged) || 0;
+    setAutoTagProgress({
+      visible: true,
+      text: `${tagged} of ${queuedCount} tagged`,
+      fraction: queuedCount ? tagged / queuedCount : null,
+    });
     setStatus(
       els.libraryStatus,
       `Auto-tagging ${queuedCount} PDF${queuedCount === 1 ? "" : "s"}... ${tagged} tagged so far.`
@@ -272,6 +308,7 @@ async function runAutoTagSweep() {
     // The sweep is one background LLM run that can outlive many refreshes;
     // track it to completion so the outcome (or its failures) is visible.
     const finalStatus = await pollAutoTagRun(queued.length);
+    setAutoTagProgress({ visible: false });
     await refreshPdfs({ force: true });
     if (!finalStatus) {
       showToast("Auto-tag is still running in the background; refresh later to see the rest.", { kind: "info", timeoutMs: 10000 });
@@ -302,6 +339,7 @@ async function runAutoTagSweep() {
     if (els.pdfAutoTagButton) {
       els.pdfAutoTagButton.disabled = false;
     }
+    setAutoTagProgress({ visible: false });
   }
 }
 
@@ -344,6 +382,47 @@ function renderQualityCell(item) {
 }
 
 
+// Raw registry statuses humanized for the Status column, with a severity used
+// for the badge color: ok (indexed), busy (pipeline in flight), warn, bad.
+const STATUS_BADGES = {
+  queued: { label: "Queued", kind: "busy" },
+  saving_uploads: { label: "Saving upload", kind: "busy" },
+  ingesting: { label: "Ingesting", kind: "busy" },
+  ingested: { label: "Ingested", kind: "busy" },
+  indexed: { label: "Indexed", kind: "ok" },
+  not_indexed: { label: "Not indexed", kind: "warn" },
+  failed: { label: "Failed", kind: "bad" },
+  interrupted: { label: "Interrupted", kind: "bad" },
+  superseded: { label: "Superseded", kind: "warn" },
+  "": { label: "No status", kind: "muted" },
+};
+
+
+function statusBadgeHtml(status) {
+  const meta = STATUS_BADGES[String(status || "")] || { label: String(status || ""), kind: "muted" };
+  return `<span class="status-badge status-${meta.kind}" title="${escapeHtml(String(status || "") || "no status")}">${escapeHtml(meta.label)}</span>`;
+}
+
+
+function renderPdfHash(hash) {
+  const value = String(hash || "");
+  if (!value) {
+    return "";
+  }
+  return `<button type="button" class="pdf-hash-copy" data-copy-hash="${escapeHtml(value)}" title="Click to copy the full source hash">${highlightMatchesHtml(value.slice(0, 10), state.pdfSearch)}…</button>`;
+}
+
+
+function renderPdfUpdated(item) {
+  const raw = String(item.updated_at || "");
+  const relative = formatRelativeTimestamp(raw);
+  const absolute = formatBrowserTimestamp(raw);
+  const created = formatBrowserTimestamp(item.created_at);
+  const title = [absolute, created ? `Created ${created}` : ""].filter(Boolean).join(" · ");
+  return `<span class="pdf-updated" title="${escapeHtml(title)}">${escapeHtml(relative || "—")}</span>`;
+}
+
+
 function renderPdfActions(item) {
   const trust = item.trust && typeof item.trust === "object" ? item.trust : {};
   const sourceGroup = String(trust.source_group || "ungrouped");
@@ -354,9 +433,13 @@ function renderPdfActions(item) {
   const tagGroupButton = sourceGroup === "ungrouped"
     ? `<button type="button" data-pdf-action="tag-group" data-source-hash="${sourceHash}">Tag group</button>`
     : "";
+  const download = item.download_url
+    ? `<a class="download-link" href="${escapeHtml(mediaUrlWithToken(item.download_url))}" title="Download the original PDF">Download</a>`
+    : "";
   return `
     <div class="pdf-actions">
       <button type="button" data-pdf-action="preview" data-source-hash="${sourceHash}" data-has-pdf="${item.can_download ? "1" : "0"}" title="Open an in-app preview"${item.can_download || item.markdown_available ? "" : " disabled"}>Preview</button>
+      ${download}
       ${tagGroupButton}
       <button type="button" data-pdf-action="approve" data-source-hash="${sourceHash}">Approve</button>
       <button type="button" data-pdf-action="stale" data-source-hash="${sourceHash}">Flag stale</button>
@@ -391,29 +474,29 @@ function createPdfRow(item, options = {}) {
     row.id = "walkthroughFakePdfRow";
     row.classList.add("walkthrough-fake-pdf-row");
   }
-  const download = item.download_url
-    ? `<a class="download-link" href="${escapeHtml(mediaUrlWithToken(item.download_url))}">Download</a>`
-    : escapeHtml(item.path_error || "");
-  const selectCell = isUntagged && sourceHash && sourceHash !== WALKTHROUGH_FAKE_PDF_HASH
-    ? `<td class="pdf-select-col"><input type="checkbox" class="pdf-row-select" data-pdf-select="${escapeHtml(sourceHash)}" title="Select this untagged PDF"${state.selectedPdfHashes.has(sourceHash) ? " checked" : ""} /></td>`
+  // Every row is selectable (bulk actions must reach tagged/indexed docs too);
+  // only the walkthrough's fake preview row is excluded.
+  const selectable = Boolean(sourceHash) && !isFakeRow;
+  const selectCell = selectable
+    ? `<td class="pdf-select-col"><input type="checkbox" class="pdf-row-select" data-pdf-select="${escapeHtml(sourceHash)}" aria-label="Select ${escapeHtml(item.filename || sourceHash)}"${state.selectedPdfHashes.has(sourceHash) ? " checked" : ""} /></td>`
     : `<td class="pdf-select-col"></td>`;
-  if (state.selectedPdfHashes.has(sourceHash) && isUntagged && !isFakeRow) {
+  if (state.selectedPdfHashes.has(sourceHash) && selectable) {
     row.classList.add("pdf-row-selected");
   }
   row.innerHTML = `
     ${selectCell}
     <td>
       <div class="pdf-title-line">
-        <strong>${escapeHtml(item.filename || item.hash)}</strong>
+        <strong>${highlightMatchesHtml(item.filename || item.hash, state.pdfSearch)}</strong>
         ${renderPdfInterruptedBadge(item)}
       </div>
-      <span class="pdf-hash">${escapeHtml(item.hash || "")}</span>
+      ${renderPdfHash(item.hash)}
       ${renderPdfActions(item)}
     </td>
-    <td>${escapeHtml(item.status || "")}</td>
+    <td>${statusBadgeHtml(item.status)}</td>
     <td>${renderQualityCell(item)}</td>
     <td class="pdf-category-cell">${categoryBadgeHtml(item.category || "general")}</td>
-    <td>${download}</td>
+    <td>${renderPdfUpdated(item)}</td>
   `;
   return row;
 }
@@ -425,7 +508,9 @@ function pdfRowPatchKey(item) {
 
 
 function pdfRowRenderKey(item, options = {}) {
-  return stableJsonHash({ item, fake: Boolean(options.fake) });
+  // The search needle rides along: rows carry match highlighting, so an
+  // unchanged item under a new search must still re-render.
+  return stableJsonHash({ item, fake: Boolean(options.fake), search: state.pdfSearch });
 }
 
 
@@ -449,16 +534,85 @@ function patchPdfRow(item, options = {}) {
 }
 
 
+// Latest facet counts (per status/trust/group/category/quality) from the
+// last facets=1 listing; re-applied to the filter dropdowns after each
+// category-select rebuild.
+let libraryFacets = null;
+
+const FACET_SELECTS = [
+  ["pdfStatusFilterSelect", "status"],
+  ["pdfTrustFilterSelect", "trust_status"],
+  ["pdfGroupFilterSelect", "source_group"],
+  ["pdfCategoryFilterSelect", "category"],
+  ["pdfQualityFilterSelect", "quality"],
+];
+
+
+function facetOptionSuffix(count) {
+  return ` (${count})`;
+}
+
+
+// Category-select rebuilds (registry refresh, badge-facet clicks) recreate the
+// <option>s and wipe the "(n)" suffixes; re-apply the last listing's counts.
+window.addEventListener("categories:rendered", () => applyFacetCounts());
+
+
+function applyFacetCounts() {
+  if (!libraryFacets) {
+    return;
+  }
+  for (const [selectId, facetKey] of FACET_SELECTS) {
+    const select = els[selectId];
+    const counts = libraryFacets[facetKey];
+    if (!select || !counts) {
+      continue;
+    }
+    for (const option of select.options) {
+      const value = String(option.value || "").toLowerCase();
+      const base = (option.dataset.baseLabel || option.textContent.replace(/\s\(\d+\)$/, "")).trim();
+      option.dataset.baseLabel = base;
+      if (value === "all") {
+        option.textContent = base;
+        continue;
+      }
+      const count = counts[value];
+      option.textContent = count === undefined ? base : `${base}${facetOptionSuffix(count)}`;
+    }
+  }
+}
+
+
+function setLibraryBusy(busy) {
+  if (els.pdfsTable) {
+    els.pdfsTable.classList.toggle("table-loading", busy);
+  }
+  for (const id of ["pdfSearchButton", "prevPdfPageButton", "nextPdfPageButton", "pdfPageSizeSelect"]) {
+    const control = els[id];
+    if (control) {
+      control.disabled = busy;
+    }
+  }
+}
+
+
 async function refreshPdfs(options = {}) {
   if (state.activeTab !== "library" && !options.force) {
     state.uploadDataDirty = true;
     return;
   }
-  // Stale-response token (see refreshJobs).
+  // Superseded in-flight loads are aborted outright (not just discarded at
+  // render time) so rapid filter/page changes cancel their own requests.
+  if (state.pdfsAbortController) {
+    state.pdfsAbortController.abort();
+  }
+  const controller = new AbortController();
+  state.pdfsAbortController = controller;
   const fetchSeq = ++state.pdfsFetchSeq;
+  setLibraryBusy(true);
   try {
     const isAll = state.pdfPageSize === "all";
-    state.pdfLimit = isAll ? 0 : (Number(state.pdfPageSize) || 10);
+    state.pdfLimit = isAll ? 0 : (Number(state.pdfPageSize) || 25);
     const params = new URLSearchParams({
       offset: String(state.pdfOffset),
       limit: String(state.pdfLimit),
@@ -466,12 +620,14 @@ async function refreshPdfs(options = {}) {
       source_group: state.pdfGroupFilter || "all",
       trust_status: state.pdfTrustFilter || "all",
       status: state.pdfStatusFilter || "all",
+      quality: state.pdfQualityFilter || "all",
       category: state.pdfCategoryFilter || "all",
       sort: state.pdfSort || "",
+      facets: "1",
     });
     const url = `/api/pdfs?${params}`;
-    const data = await requestJson(url);
-    if (fetchSeq !== state.pdfsFetchSeq) {
+    const data = await requestJson(url, { signal: controller.signal });
+    if (fetchSeq !== state.pdfsFetchSeq || controller.signal.aborted) {
       return;
     }
     state.pdfsLoaded = true;
@@ -479,12 +635,15 @@ async function refreshPdfs(options = {}) {
       return;
     }
     state.pdfTotal = data.total || 0;
+    libraryFacets = data.facets || null;
+    applyFacetCounts();
     if (!isAll && state.pdfOffset >= state.pdfTotal && state.pdfOffset > 0) {
       state.pdfOffset = Math.max(0, Math.floor((state.pdfTotal - 1) / state.pdfLimit) * state.pdfLimit);
       return refreshPdfs({ force: true });
     }
     renderPdfRows(data.pdfs || []);
     state.pdfsRenderedUrl = url;
+    syncHashFromState(false);
     if (isAll) {
       const shown = (data.pdfs || []).length;
       els.pdfPageLabel.textContent = shown < state.pdfTotal
@@ -503,12 +662,49 @@ async function refreshPdfs(options = {}) {
       });
     }
   } catch (error) {
-    setStatus(els.libraryStatus, error.message, true);
+    if (!controller.signal.aborted) {
+      setStatus(els.libraryStatus, error.message, true);
+    }
+  } finally {
+    if (fetchSeq === state.pdfsFetchSeq) {
+      setLibraryBusy(false);
+    }
   }
 }
 
 
 async function handlePdfAction(event) {
+  // Click-to-copy source hash chip in the PDF cell (toasts on success/failure).
+  const copyChip = event.target.closest("[data-copy-hash]");
+  if (copyChip) {
+    await copyTextToClipboard(copyChip.dataset.copyHash || "");
+    return;
+  }
+  // Empty-state call to action ("Clear filters" / "Go to upload").
+  const emptyAction = event.target.closest("[data-library-action]");
+  if (emptyAction) {
+    if (emptyAction.dataset.libraryAction === "clear-filters") {
+      state.pdfSearch = "";
+      if (els.pdfSearchInput) {
+        els.pdfSearchInput.value = "";
+      }
+      state.pdfGroupFilter = "all";
+      state.pdfTrustFilter = "all";
+      state.pdfStatusFilter = "all";
+      state.pdfQualityFilter = "all";
+      state.pdfCategoryFilter = "all";
+      state.pdfOffset = 0;
+      if (els.pdfGroupFilterSelect) els.pdfGroupFilterSelect.value = "all";
+      if (els.pdfTrustFilterSelect) els.pdfTrustFilterSelect.value = "all";
+      if (els.pdfStatusFilterSelect) els.pdfStatusFilterSelect.value = "all";
+      if (els.pdfQualityFilterSelect) els.pdfQualityFilterSelect.value = "all";
+      _populateCategorySelect(els.pdfCategoryFilterSelect, { value: "all", includeAll: true, allLabel: "All categories" });
+      refreshPdfs({ force: true });
+    } else if (emptyAction.dataset.libraryAction === "go-upload") {
+      activateTab("upload");
+    }
+    return;
+  }
   // Category badge in the row: a one-click facet filter for that category.
   const filterBadge = event.target.closest("[data-category-filter]");
   if (filterBadge) {
@@ -520,6 +716,7 @@ async function handlePdfAction(event) {
       includeAll: true,
       allLabel: "All categories",
     });
+    applyFacetCounts();
     refreshPdfs({ force: true });
     return;
   }
@@ -678,6 +875,23 @@ async function pdfFilesFromList(files) {
 
 
 let pdfPreviewActive = { sourceHash: "", mode: "pdf" };
+// Hash of the preview target most recently opened, so "Open in Review" can
+// jump the Review tab to the document the user was just looking at.
+let pdfPreviewLastHash = "";
+// Filename of the most recently opened preview, for the "Ask about this"
+// composer scaffold.
+let pdfPreviewLastFilename = "";
+
+
+export function currentPdfPreviewFilename() {
+  return pdfPreviewLastFilename;
+}
+
+function setPdfPreviewLoading(visible) {
+  if (els.pdfPreviewLoading) {
+    els.pdfPreviewLoading.hidden = !visible;
+  }
+}
 
 export function setPdfPreviewMode(mode) {
   pdfPreviewActive.mode = mode;
@@ -691,6 +905,7 @@ export function setPdfPreviewMode(mode) {
     // under document B's title after the preview target changed.
     const requestedHash = pdfPreviewActive.sourceHash;
     els.pdfPreviewText.textContent = "Loading extracted text…";
+    setPdfPreviewLoading(true);
     requestJson(`/api/pdfs/${encodeURIComponent(requestedHash)}/markdown`)
       .then(async (payload) => {
         if (pdfPreviewActive.sourceHash !== requestedHash || !els.pdfPreviewOverlay || els.pdfPreviewOverlay.hidden) {
@@ -702,13 +917,18 @@ export function setPdfPreviewMode(mode) {
           els.pdfPreviewText.textContent = "";
         }
         els.pdfPreviewText.dataset.loaded = "1";
+        setPdfPreviewLoading(false);
       })
       .catch((error) => {
         if (pdfPreviewActive.sourceHash !== requestedHash || !els.pdfPreviewOverlay || els.pdfPreviewOverlay.hidden) {
           return;
         }
-        els.pdfPreviewText.textContent = error.message;
+        els.pdfPreviewText.textContent = `Could not load the extracted text: ${error.message}`;
+        setPdfPreviewLoading(false);
       });
+  } else if (showPdf) {
+    // The <iframe> load handler clears the spinner once the document lands.
+    setPdfPreviewLoading(true);
   }
 }
 
@@ -717,6 +937,8 @@ function openPdfPreview(sourceHash, filename, { preferText = false } = {}) {
     return;
   }
   pdfPreviewActive = { sourceHash, mode: preferText ? "text" : "pdf" };
+  pdfPreviewLastHash = sourceHash;
+  pdfPreviewLastFilename = String(filename || "").trim();
   els.pdfPreviewTitle.textContent = `Preview — ${filename}`;
   els.pdfPreviewDownloadLink.href = mediaUrlWithToken(`/api/pdfs/${encodeURIComponent(sourceHash)}/download`);
   els.pdfPreviewFrame.src = preferText ? "about:blank" : mediaUrlWithToken(`/api/pdfs/${encodeURIComponent(sourceHash)}/view`);
@@ -736,7 +958,22 @@ function closePdfPreview() {
   els.pdfPreviewFrame.hidden = true;
   els.pdfPreviewText.innerHTML = "";
   delete els.pdfPreviewText.dataset.loaded;
+  setPdfPreviewLoading(false);
   els.pdfPreviewOverlay.hidden = true;
+}
+
+export function consumePdfPreviewHashForReview() {
+  const hash = pdfPreviewLastHash;
+  pdfPreviewLastHash = "";
+  return hash;
+}
+
+// Called from app.js when the preview <iframe> fires `load`: clears the
+// spinner once the PDF document has landed (or failed to render).
+export function pdfPreviewFrameDidLoad() {
+  if (pdfPreviewActive.mode === "pdf") {
+    setPdfPreviewLoading(false);
+  }
 }
 
 
@@ -784,6 +1021,18 @@ function ensureWalkthroughFakePdf() {
 }
 
 
+function libraryFiltersActive() {
+  return Boolean(
+    state.pdfSearch
+    || (state.pdfGroupFilter || "all") !== "all"
+    || (state.pdfTrustFilter || "all") !== "all"
+    || (state.pdfStatusFilter || "all") !== "all"
+    || (state.pdfQualityFilter || "all") !== "all"
+    || (state.pdfCategoryFilter || "all") !== "all"
+  );
+}
+
+
 function renderPdfRows(items) {
   const rows = [];
   state.walkthroughFakePdfVisible = false;
@@ -797,10 +1046,13 @@ function renderPdfRows(items) {
   if (!rows.length) {
     const emptyRow = document.createElement("tr");
     emptyRow.className = "library-empty-state";
-    const detail = state.pdfSearch || state.pdfGroupFilter !== "all" || state.pdfTrustFilter !== "all" || state.pdfStatusFilter !== "all" || state.pdfCategoryFilter !== "all"
+    const actions = libraryFiltersActive()
+      ? '<button type="button" data-library-action="clear-filters">Clear filters</button>'
+      : '<button type="button" data-library-action="go-upload">Go to upload</button>';
+    const detail = libraryFiltersActive()
       ? "No PDFs match the current search or filters."
       : "No PDFs yet — upload some on the Documents tab.";
-    emptyRow.innerHTML = `<td colspan="6" class="library-empty-cell">${escapeHtml(detail)}</td>`;
+    emptyRow.innerHTML = `<td colspan="6" class="library-empty-cell"><div class="library-empty-actions"><span>${escapeHtml(detail)}</span>${actions}</div></td>`;
     els.pdfsBody.replaceChildren(emptyRow);
     return;
   }
@@ -826,6 +1078,7 @@ function renderPdfRows(items) {
 
 export {
   applyBulkTagGroup,
+  bulkSelectAllMatching,
   clearPdfSelection,
   closePdfPreview,
   createPdfRow,
@@ -849,6 +1102,7 @@ export {
   renderQualityCell,
   runAutoTagSweep,
   saveReviewerName,
+  statusBadgeHtml,
   syncPdfSelectAllState,
   syncPdfSelectionAfterRender,
   togglePdfSelection,
@@ -893,30 +1147,55 @@ export function handleLibrarySortClick(event) {
 }
 
 // -- bulk destructive/long operations ----------------------------------------
-// Client-side sequential loops over the per-source endpoints: bounded by the
-// selection size, each step reports progress, and the whole run is guarded by
-// a typed confirmation.
+// One server-side bulk request per operation (the sequential per-hash loops
+// made large selections slow and half-finished); the server reports per-hash
+// failures. Destructive runs keep the typed confirmation.
 
-async function bulkPdfOperation(hashes, runOne, label) {
-  let ok = 0;
-  const failures = [];
-  for (const hash of hashes) {
-    try {
-      await runOne(hash);
-      ok += 1;
-      showToast(`${label} ${ok}/${hashes.length} done.`, { kind: "info", timeoutMs: 2500 });
-    } catch (error) {
-      failures.push(`${hash.slice(0, 8)}: ${error.message}`);
+// One request may select at most this many sources (mirrors the server cap).
+const BULK_SELECT_ALL_CAP = 500;
+
+// (Exported via the block below.)
+async function bulkSelectAllMatching() {
+  const params = new URLSearchParams({    offset: "0",
+    limit: String(BULK_SELECT_ALL_CAP),
+    search: state.pdfSearch,
+    source_group: state.pdfGroupFilter || "all",
+    trust_status: state.pdfTrustFilter || "all",
+    status: state.pdfStatusFilter || "all",
+    quality: state.pdfQualityFilter || "all",
+    category: state.pdfCategoryFilter || "all",
+    sort: state.pdfSort || "",
+  });
+  try {
+    const data = await requestJson(`/api/pdfs?${params}`);
+    for (const row of data.pdfs || []) {
+      const hash = String(row.hash || "");
+      if (hash) {
+        state.selectedPdfHashes.add(hash);
+      }
     }
+    syncPdfSelectionAfterRender();
+    const total = Number(data.total || 0);
+    const selected = state.selectedPdfHashes.size;
+    if (total > (data.pdfs || []).length) {
+      showToast(`Selected the first ${selected} of ${total} matching documents (server cap).`, { kind: "info" });
+      setStatus(els.libraryStatus, `Selected ${selected} of ${total} matching documents; refine the filters to reach the rest.`);
+    } else {
+      showToast(`${selected} document${selected === 1 ? "" : "s"} selected.`, { kind: "success", timeoutMs: 2500 });
+    }
+  } catch (error) {
+    toastError(error);
+    setStatus(els.libraryStatus, error.message, true);
   }
-  if (failures.length) {
-    showToast(`${label} finished with ${failures.length} failure(s): ${failures.slice(0, 3).join("; ")}`, { kind: "error" });
-  } else {
-    showToast(`${label} finished (${ok}).`, { kind: "success" });
-  }
-  clearPdfSelection();
-  await refreshPdfs({ force: true });
 }
+
+
+function summarizeBulkFailures(prefix, failures) {
+  const details = failures.map((item) => `${String(item.source_hash || "").slice(0, 8)}: ${item.error}`);
+  showToast(`${prefix} finished with ${failures.length} failure(s): ${details.slice(0, 3).join("; ")}`, { kind: "error" });
+  setStatus(els.libraryStatus, `${prefix}: ${failures.length} failed. ${details.slice(0, 3).join("; ")}`, true);
+}
+
 
 export async function bulkDeleteSelected() {
   const hashes = Array.from(state.selectedPdfHashes);
@@ -932,33 +1211,126 @@ export async function bulkDeleteSelected() {
   if (!confirmed) {
     return;
   }
-  await bulkPdfOperation(
-    hashes,
-    (hash) => requestJson(`/api/pdfs/${encodeURIComponent(hash)}`, { method: "DELETE" }),
-    "Delete",
-  );
+  try {
+    const result = await requestJson("/api/pdfs/delete-bulk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source_hashes: hashes }),
+    });
+    const deleted = (result.deleted || []).length;
+    const failures = result.failed || [];
+    if (failures.length) {
+      summarizeBulkFailures(`Deleted ${deleted} of ${hashes.length}`, failures);
+    } else {
+      showToast(`Deleted ${deleted} source${deleted === 1 ? "" : "s"}.`, { kind: "success" });
+      setStatus(els.libraryStatus, `Deleted ${deleted} source${deleted === 1 ? "" : "s"}.`);
+    }
+  } catch (error) {
+    toastError(error);
+    setStatus(els.libraryStatus, error.message, true);
+  }
+  clearPdfSelection();
   markIndexDirty();
   await refreshJobs({ force: true });
+  await refreshPdfs({ force: true });
 }
 
-export async function bulkRerunSelected() {
+
+async function bulkJobOperation(route, verb) {
   const hashes = Array.from(state.selectedPdfHashes);
   if (!hashes.length) {
     return;
   }
+  try {
+    const result = await requestJson(route, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source_hashes: hashes }),
+    });
+    const queued = (result.queued || []).length;
+    const failures = result.failed || [];
+    if (failures.length) {
+      summarizeBulkFailures(`${verb} queued ${queued} of ${hashes.length}`, failures);
+    } else {
+      showToast(`${verb} queued for ${queued} source${queued === 1 ? "" : "s"}.`, { kind: "success" });
+      setStatus(els.libraryStatus, `${verb} queued for ${queued} source${queued === 1 ? "" : "s"}. Track progress on the Documents tab.`);
+    }
+  } catch (error) {
+    toastError(error);
+    setStatus(els.libraryStatus, error.message, true);
+  }
+  clearPdfSelection();
+  markIndexDirty();
+  await refreshJobs({ force: true });
+  await refreshPdfs({ force: true });
+}
+
+
+export async function bulkRerunSelected() {
   const confirmed = await confirmAction(
-    `Re-run ${hashes.length} source(s)?`,
-    "Re-runs ingestion and indexing for each selected source as sequential background jobs.",
+    `Re-run ${state.selectedPdfHashes.size} source(s)?`,
+    "Re-runs ingestion and indexing for each selected source as background jobs.",
     "Re-run all",
   );
   if (!confirmed) {
     return;
   }
-  await bulkPdfOperation(
-    hashes,
-    (hash) => requestJson(`/api/pdfs/${encodeURIComponent(hash)}/reprocess`, { method: "POST" }),
-    "Re-run",
+  await bulkJobOperation("/api/pdfs/reprocess-bulk", "Re-run");
+}
+
+
+export async function bulkReindexSelected() {
+  const confirmed = await confirmAction(
+    `Re-index ${state.selectedPdfHashes.size} source(s)?`,
+    "Rebuilds the index for each selected source from its extracted Markdown, without re-running ingestion.",
+    "Re-index all",
   );
-  markIndexDirty();
-  await refreshJobs({ force: true });
+  if (!confirmed) {
+    return;
+  }
+  await bulkJobOperation("/api/pdfs/reindex-bulk", "Re-index");
+}
+
+
+export async function bulkReviewSelected(reviewStatus) {
+  const hashes = Array.from(state.selectedPdfHashes);
+  if (!hashes.length) {
+    return;
+  }
+  const reviewer = await ensureReviewerName();
+  if (!reviewer) {
+    return;
+  }
+  try {
+    const result = await requestJson("/api/pdfs/trust/bulk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source_hashes: hashes, review_status: reviewStatus, reviewed_by: reviewer }),
+    });
+    const updated = (result.updated || []).length;
+    const failures = result.failed || [];
+    const label = reviewStatus === "approved" ? "approved" : "rejected";
+    if (failures.length) {
+      summarizeBulkFailures(`Marked ${updated} of ${hashes.length} ${label}`, failures);
+    } else {
+      showToast(`Marked ${updated} source${updated === 1 ? "" : "s"} as ${label}.`, { kind: "success" });
+      setStatus(els.libraryStatus, `Marked ${updated} source${updated === 1 ? "" : "s"} as ${label}.`);
+    }
+    let patchedAny = false;
+    for (const item of result.updated || []) {
+      if (item.pdf) {
+        patchedAny = patchPdfRow(item.pdf, { skipSelectionSync: true }) || patchedAny;
+      }
+    }
+    if (patchedAny) {
+      syncPdfSelectionAfterRender();
+    }
+    // Rows are patched in place, but the facet counts (Trust: Approved (n))
+    // only refresh with a fresh listing.
+    await refreshPdfs({ force: true });
+  } catch (error) {
+    toastError(error);
+    setStatus(els.libraryStatus, error.message, true);
+  }
+  clearPdfSelection();
 }

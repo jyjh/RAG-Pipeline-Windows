@@ -1,6 +1,6 @@
 // Ask tab: saved chats, streaming answers, presets, sources/citations, message actions.
 
-import { ANSWER_PRESETS, ANSWER_PRESET_STORAGE_KEY, CHAT_AUTO_SCROLL_THRESHOLD, CHAT_HISTORY_LIMIT, CHAT_MESSAGE_LIMIT, CHAT_STORAGE_KEY, CHAT_UI_STORAGE_KEY, CITATION_PATTERN, LIVE_RENDER_INTERVAL_MS, STREAM_TAIL_HOLD_CHARS, STREAM_TAIL_MAX_CHARS, applyApiKeyHeaders, blockBoundariesBefore, confirmAction, copyTextToClipboard, els, errorFromResponse, escapeHtml, formatBytes, inlineNotePrompt, isDebugMode, isSafeMarkdownCommit, mediaUrlWithToken, newId, nowIso, numericSetting, patchTableRows, promptForApiKey, promptText, renderMarkdown, requestJson, showToast, softBoundariesBefore, sourceGroupTitle, sourceGroupWeight, stableJson, state } from "./core.js";
+import { ANSWER_PRESETS, ANSWER_PRESET_STORAGE_KEY, CHAT_AUTO_SCROLL_THRESHOLD, CHAT_HISTORY_LIMIT, CHAT_MESSAGE_LIMIT, CHAT_STORAGE_KEY, CHAT_UI_STORAGE_KEY, CITATION_PATTERN, LIVE_RENDER_INTERVAL_MS, STREAM_TAIL_HOLD_CHARS, STREAM_TAIL_MAX_CHARS, applyApiKeyHeaders, blockBoundariesBefore, confirmAction, copyTextToClipboard, els, errorFromResponse, escapeHtml, formatBytes, inlineNotePrompt, isDebugMode, isSafeMarkdownCommit, mediaUrlWithToken, newId, nowIso, numericSetting, patchTableRows, promptForApiKey, promptText, renderMarkdown, requestJson, showToast, softBoundariesBefore, sourceGroupTitle, sourceGroupWeight, stableJson, stableJsonHash, state } from "./core.js";
 import { createJobRow, refreshHealth, rememberJobLogOpenState, updateComposerSettingsSummary } from "./status.js";
 import { ensureWalkthroughFakePdf, removeWalkthroughFakePdf } from "./library.js";
 import { adminCard, adminMetricRow, adminStatusBadge } from "./admin.js";
@@ -418,6 +418,8 @@ function renderSavedChats() {
 
 function selectChat(chatId) {
   if (state.streamingChatId) {
+    // A silent no-op reads as a dead click; say why the switch is refused.
+    showToast("Wait for the current answer to finish (or press Stop) before switching chats.", { kind: "info" });
     return;
   }
   if (!state.chats.some((chat) => chat.id === chatId)) {
@@ -752,6 +754,12 @@ function renderJobRows(jobs) {
   patchTableRows(els.jobsBody, jobs, {
     keyFor(job) {
       return `job:${String(job.id || "")}`;
+    },
+    // The row text includes search-match highlighting, so the render key must
+    // change with the search too — otherwise a still-matching row keeps its
+    // old <mark>s after the query is edited.
+    renderKeyFor(job) {
+      return stableJsonHash({ job, search: state.jobSearch });
     },
     createRow: createJobRow,
   });

@@ -3442,3 +3442,205 @@ html[data-theme="dark"] .category-badge-custom {
 .ask-selection-pill:hover {
   border-color: var(--accent);
 }
+
+/* ---------------------------------------------------------------------------
+ * Review + Library usability: status badges, hash copy chip, updated column,
+ * busy states, auto-tag progress, preview loading, empty-state CTAs.
+ * ------------------------------------------------------------------------- */
+
+/* Pipeline status badges (Library + Review documents view). The jobs table
+ * already owns .status-good; these kinds cover the pipeline statuses. */
+.status-badge.status-ok {
+  background: var(--good-strong-bg);
+  color: var(--good);
+}
+
+.status-badge.status-busy {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.status-badge.status-warn {
+  border: 1px solid var(--warn-line);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.status-badge.status-muted {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+}
+
+/* Click-to-copy source hash chip (replaces the always-full 64-char hash). */
+.pdf-hash-copy {
+  border: 0;
+  padding: 0;
+  background: none;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: copy;
+}
+
+.pdf-hash-copy:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+/* Updated column: compact relative time, absolute time in the tooltip. */
+.pdf-updated {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Row action groups inside the Review documents list. */
+.doc-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.doc-row-actions button {
+  padding: 2px 8px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.doc-row-actions button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.doc-row-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Busy state for the Library/Review tables: supersede-fast loads still give
+ * visible feedback while controls are disabled. */
+table.data-table.table-loading tbody {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+table.data-table.table-loading {
+  position: relative;
+}
+
+/* Auto-tag run progress (inline with the Auto-tag button). */
+.auto-tag-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.auto-tag-progress-track {
+  display: inline-block;
+  width: 120px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.auto-tag-progress-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.4s ease;
+}
+
+.auto-tag-progress-fill.indeterminate {
+  width: 35% !important;
+  animation: auto-tag-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes auto-tag-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(320%); }
+}
+
+/* Library empty-state call to action. */
+.library-empty-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 10px 0;
+}
+
+.library-empty-actions button {
+  padding: 4px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.library-empty-actions button:hover {
+  background: var(--accent);
+  color: var(--surface);
+}
+
+/* Preview modal loading veil. */
+.pdf-preview-body {
+  position: relative;
+  min-height: 140px;
+}
+
+.pdf-preview-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 13px;
+  background: var(--surface);
+  z-index: 1;
+}
+
+.pdf-preview-loading[hidden] {
+  display: none;
+}
+
+.spinner {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--accent);
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: pdf-preview-spin 0.9s linear infinite;
+}
+
+@keyframes pdf-preview-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Search-match highlighting: rows show WHY they matched the current query. */
+mark.search-match {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+/* Jobs table "When" cell: relative time, absolute details on hover. */
+.job-when {
+  white-space: nowrap;
+  color: var(--muted);
+}

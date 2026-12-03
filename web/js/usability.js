@@ -135,6 +135,21 @@ function composeQuestion(text) {
   }, 0);
 }
 
+// Bridge from a found document to a question about it: primes the composer
+// with a scaffold that names the file (retrieval keys on the name) and leaves
+// the caret ready for the actual topic.
+export function askAboutDocument(filename) {
+  const name = String(filename || "").trim();
+  if (!name) {
+    return;
+  }
+  composeQuestion(`What does “${name}” say about `);
+  window.setTimeout(() => {
+    const end = els.questionInput.value.length;
+    els.questionInput.setSelectionRange(end, end);
+  }, 0);
+}
+
 // -- templates dialog ---------------------------------------------------------
 
 function openTemplatesDialog() {

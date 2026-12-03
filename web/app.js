@@ -1,16 +1,16 @@
 // App entry: wires modules to the DOM. All feature logic lives in web/js/*.
 // Modules are ES modules (deferred), so the DOM is parsed before this runs.
 
-import { ANSWER_PRESETS, clearApiKey, closeSourceGroupPrompt, els, loadApiKey, parseSourceGroupInput, reloadAfterCacheClear, selectAllUntaggedPdfs, setApiKey, state, stopGeneration, CHAT_UI_STORAGE_KEY } from "./js/core.js";
-import { applyUpdate, handleJobAction, handleVisibilityChange, refreshHealth, refreshJobs, refreshUpdateStatus, scheduleHealthPolling, scheduleJobsPolling, scheduleUpdatePolling, updateComposerSettingsSummary } from "./js/status.js";
+import { ANSWER_PRESETS, clearApiKey, closeSourceGroupPrompt, debounce, els, loadApiKey, parseSourceGroupInput, reloadAfterCacheClear, selectAllVisiblePdfs, setApiKey, showToast, state, stopGeneration, CHAT_UI_STORAGE_KEY } from "./js/core.js";
+import { applyUpdate, handleJobAction, handleVisibilityChange, refreshHealth, refreshJobs, refreshUpdateStatus, scheduleHealthPolling, scheduleJobsPolling, scheduleUpdatePolling, showJobsFilteredByStatus, updateComposerSettingsSummary } from "./js/status.js";
 import { clearStagedUploadFiles, clearUploadDrag, enqueueReindex, fileToGroupSelect, handleUploadDrag, handleUploadDrop, renderUploadGroupSelectors, setSelectedUploadFiles, updateSelectedFilesLabel, uploadFiles } from "./js/upload.js";
-import { applyBulkTagGroup, clearPdfSelection, closePdfPreview, handlePdfAction, loadReviewerName, refreshPdfs, runAutoTagSweep, saveReviewerName, syncPdfSelectAllState, togglePdfSelection, updatePdfBulkBar, handleLibrarySortClick, bulkDeleteSelected, bulkRerunSelected, setPdfPreviewMode } from "./js/library.js";
+import { applyBulkTagGroup, bulkReindexSelected, bulkReviewSelected, bulkSelectAllMatching, clearPdfSelection, closePdfPreview, consumePdfPreviewHashForReview, currentPdfPreviewFilename, handlePdfAction, loadReviewerName, pdfPreviewFrameDidLoad, refreshPdfs, runAutoTagSweep, saveReviewerName, syncPdfSelectAllState, togglePdfSelection, updatePdfBulkBar, handleLibrarySortClick, bulkDeleteSelected, bulkRerunSelected, setPdfPreviewMode } from "./js/library.js";
 import { bulkMoveSelectedToCategory, createCategoryFromAdmin, deleteCategoryFromAdmin, refreshCategories, updateCategoryWeight } from "./js/categories.js";
-import { endInlineEdit, handleIndexAction, loadIndex, runIndexVectorSearch, handleDocumentListClick, refreshDocumentList, setReviewViewMode, reviewViewMode } from "./js/review.js";
+import { applyReviewSearch, endInlineEdit, handleDocumentRecordsFilter, handleIndexAction, runIndexVectorSearch, handleDocumentListClick, refreshDocumentList, setReviewViewMode, setReviewCategory, setReviewPageSize, shiftReviewPage, reviewViewMode, openReviewForDocument } from "./js/review.js";
 import { applyAnswerPreset, assistantMessageParts, cancelInlineMessageEdit, createChat, focusSourceForCitation, hideCitationPopover, loadChatState, persistChatState, renderActiveChat, renderSavedChats, restoreAnswerPreset, sendQuestion, setChatSidebarCollapsed, showCitationPopover } from "./js/chat.js";
 import { createAdminApiKey, enqueueBackup, enqueueRebuild, enqueueReingest, handleAdminKeyAction, handleAdminPermSetAction, handleBackupAction, loadIndexBackups, refreshAdminPanel, resetPermSetEditor, saveAdminPermSet, toggleRestorePanel, refreshUpdatePanel, enqueueCompact, enqueueRebuildVectorIndex, shutdownServer } from "./js/admin.js";
-import { acceptWelcomeTutorialPrompt, activateTab, applyTheme, closeCachePrompt, closeSettingsDialog, closeWalkthrough, closeWelcomeTutorialPrompt, handleGlobalShortcut, loadAppSidebarCollapsed, loadThemePreference, markComposerSettingsCustom, maybeStartFirstVisitWalkthrough, nextWalkthroughStep, openSettingsDialog, previousWalkthroughStep, resolveTheme, setAppSidebarCollapsed, setThemePreference, startWalkthrough, welcomeTutorialPromptOpen, handleSidebarKeydown } from "./js/shell.js";
-import { closeTemplatesDialog, initUsabilityHelpers } from "./js/usability.js";
+import { acceptWelcomeTutorialPrompt, activateTab, applyTheme, closeCachePrompt, closeSettingsDialog, closeWalkthrough, closeWelcomeTutorialPrompt, handleGlobalShortcut, loadAppSidebarCollapsed, loadThemePreference, markComposerSettingsCustom, maybeStartFirstVisitWalkthrough, nextWalkthroughStep, openSettingsDialog, previousWalkthroughStep, resolveTheme, restoreStateFromHash, setAppSidebarCollapsed, setThemePreference, startWalkthrough, syncHashFromState, welcomeTutorialPromptOpen, handleSidebarKeydown } from "./js/shell.js";
+import { closeTemplatesDialog, initUsabilityHelpers, askAboutDocument } from "./js/usability.js";
 
 document.querySelectorAll("[data-tab-target]").forEach((button) => {
   button.addEventListener("click", () => {
@@ -212,11 +212,16 @@ els.pdfSearchButton.addEventListener("click", () => {
   refreshPdfs({ force: true });
 });
 
+// Search-as-you-type (debounced); Enter still applies immediately.
+const runPdfSearch = () => {
+  state.pdfSearch = els.pdfSearchInput.value.trim();
+  state.pdfOffset = 0;
+  refreshPdfs({ force: true });
+};
+els.pdfSearchInput.addEventListener("input", debounce(runPdfSearch, 300));
 els.pdfSearchInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
-    state.pdfSearch = els.pdfSearchInput.value.trim();
-    state.pdfOffset = 0;
-    refreshPdfs({ force: true });
+    runPdfSearch();
   }
 });
 
@@ -244,6 +249,14 @@ if (els.pdfStatusFilterSelect) {
   });
 }
 
+if (els.pdfQualityFilterSelect) {
+  els.pdfQualityFilterSelect.addEventListener("change", () => {
+    state.pdfQualityFilter = els.pdfQualityFilterSelect.value || "all";
+    state.pdfOffset = 0;
+    refreshPdfs({ force: true });
+  });
+}
+
 if (els.pdfCategoryFilterSelect) {
   els.pdfCategoryFilterSelect.addEventListener("change", () => {
     state.pdfCategoryFilter = els.pdfCategoryFilterSelect.value || "all";
@@ -254,9 +267,7 @@ if (els.pdfCategoryFilterSelect) {
 
 if (els.indexCategorySelect) {
   els.indexCategorySelect.addEventListener("change", () => {
-    state.indexCategory = els.indexCategorySelect.value || "general";
-    state.offset = 0;
-    loadIndex();
+    setReviewCategory(els.indexCategorySelect.value);
   });
 }
 
@@ -476,12 +487,20 @@ els.pdfsBody.addEventListener("change", (event) => {
 
 if (els.pdfSelectAllCheckbox) {
   els.pdfSelectAllCheckbox.addEventListener("change", () => {
-    selectAllUntaggedPdfs(els.pdfSelectAllCheckbox.checked);
+    selectAllVisiblePdfs(els.pdfSelectAllCheckbox.checked);
   });
 }
 
 if (els.pdfBulkTagButton) {
   els.pdfBulkTagButton.addEventListener("click", applyBulkTagGroup);
+}
+
+if (els.pdfBulkApproveButton) {
+  els.pdfBulkApproveButton.addEventListener("click", () => bulkReviewSelected("approved"));
+}
+
+if (els.pdfBulkRejectButton) {
+  els.pdfBulkRejectButton.addEventListener("click", () => bulkReviewSelected("rejected"));
 }
 
 
@@ -491,6 +510,10 @@ if (els.pdfAutoTagButton) {
 
 if (els.pdfBulkClearButton) {
   els.pdfBulkClearButton.addEventListener("click", clearPdfSelection);
+}
+
+if (els.pdfBulkSelectAllButton) {
+  els.pdfBulkSelectAllButton.addEventListener("click", bulkSelectAllMatching);
 }
 
 els.jobsBody.addEventListener("click", handleJobAction);
@@ -557,6 +580,14 @@ els.jobSearchInput.addEventListener("keydown", (event) => {
   }
 });
 
+if (els.jobsStatusFilterSelect) {
+  els.jobsStatusFilterSelect.addEventListener("change", () => {
+    state.jobsStatusFilter = els.jobsStatusFilterSelect.value || "all";
+    state.jobsOffset = 0;
+    refreshJobs({ force: true });
+  });
+}
+
 els.pdfPageSizeSelect.addEventListener("change", () => {
   state.pdfPageSize = els.pdfPageSizeSelect.value;
   state.pdfOffset = 0;
@@ -602,16 +633,15 @@ els.nextJobsPageButton.addEventListener("click", () => {
 });
 
 els.searchButton.addEventListener("click", () => {
-  state.offset = 0;
-  state.search = els.searchInput.value.trim();
-  loadIndex();
+  applyReviewSearch();
 });
 
+// Search-as-you-type in the Review tab (chunks content or document names,
+// depending on the active view), debounced; Enter applies immediately.
+els.searchInput.addEventListener("input", debounce(() => applyReviewSearch(), 300));
 els.searchInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
-    state.offset = 0;
-    state.search = els.searchInput.value.trim();
-    loadIndex();
+    applyReviewSearch();
   }
 });
 
@@ -624,28 +654,50 @@ els.vectorSearchInput.addEventListener("keydown", (event) => {
 });
 
 els.indexPageSizeSelect.addEventListener("change", () => {
-  state.indexPageSize = els.indexPageSizeSelect.value;
-  state.offset = 0;
-  loadIndex();
+  setReviewPageSize(els.indexPageSizeSelect.value);
 });
 
 els.prevPageButton.addEventListener("click", () => {
-  if (state.indexPageSize === "all") {
+  if (state.indexPageSize === "all" && reviewViewMode() !== "documents") {
     return;
   }
-  state.offset = Math.max(0, state.offset - state.limit);
-  loadIndex();
+  shiftReviewPage(-1);
 });
 
 els.nextPageButton.addEventListener("click", () => {
-  if (state.indexPageSize === "all") {
+  if (state.indexPageSize === "all" && reviewViewMode() !== "documents") {
     return;
   }
-  state.offset += state.limit;
-  loadIndex();
+  shiftReviewPage(1);
 });
 
 els.indexBody.addEventListener("click", handleIndexAction);
+
+if (els.prevDocsPageButton) {
+  els.prevDocsPageButton.addEventListener("click", () => {
+    if (state.docsPageSize === "all") {
+      return;
+    }
+    shiftReviewPage(-1);
+  });
+}
+
+if (els.nextDocsPageButton) {
+  els.nextDocsPageButton.addEventListener("click", () => {
+    if (state.docsPageSize === "all") {
+      return;
+    }
+    shiftReviewPage(1);
+  });
+}
+
+if (els.docsPageSizeSelect) {
+  els.docsPageSizeSelect.addEventListener("change", () => {
+    state.docsPageSize = els.docsPageSizeSelect.value;
+    state.docsOffset = 0;
+    refreshDocumentList({ force: true });
+  });
+}
 
 els.chatForm.addEventListener("submit", sendQuestion);
 // Composer: autosize to content (Claude/Gemini-style pill) and Enter-to-send
@@ -676,6 +728,7 @@ els.sendButton.addEventListener("click", (event) => {
 
 els.newChatButton.addEventListener("click", () => {
   if (state.streamingChatId) {
+    showToast("Wait for the current answer to finish (or press Stop) before starting a new chat.", { kind: "info" });
     return;
   }
   createChat({ activate: true });
@@ -724,6 +777,41 @@ loadThemePreference();
 
 loadAppSidebarCollapsed();
 
+// Deep link: a "#/tab=...&..." hash restores the tab plus its filter/search/
+// page state before the first data load. The visible filter controls are
+// synced to the restored state so the UI reads the same as the URL.
+const initialHashTab = restoreStateFromHash();
+if (initialHashTab) {
+  if (els.pdfSearchInput) {
+    els.pdfSearchInput.value = state.pdfSearch;
+  }
+  if (els.pdfGroupFilterSelect) els.pdfGroupFilterSelect.value = state.pdfGroupFilter;
+  if (els.pdfTrustFilterSelect) els.pdfTrustFilterSelect.value = state.pdfTrustFilter;
+  if (els.pdfStatusFilterSelect) els.pdfStatusFilterSelect.value = state.pdfStatusFilter;
+  if (els.pdfQualityFilterSelect) els.pdfQualityFilterSelect.value = state.pdfQualityFilter;
+  if (els.indexCategorySelect) els.indexCategorySelect.value = state.indexCategory;
+  if (initialHashTab === "index") {
+    if (state.reviewViewMode === "documents") {
+      if (els.searchInput) els.searchInput.value = state.docsSearch;
+    } else if (els.searchInput) {
+      els.searchInput.value = state.search;
+    }
+  }
+  activateTab(initialHashTab);
+  if (initialHashTab === "index" && state.reviewViewMode === "documents") {
+    setReviewViewMode("documents");
+  }
+}
+// Browser Back/Forward crosses tab changes pushed by activateTab.
+window.addEventListener("popstate", () => {
+  const tab = restoreStateFromHash();
+  if (tab && tab !== state.activeTab) {
+    activateTab(tab);
+  } else {
+    syncHashFromState(false);
+  }
+});
+
 loadChatState();
 
 restoreAnswerPreset();
@@ -770,7 +858,35 @@ document.getElementById("updatePanelRefreshButton").addEventListener("click", ()
 // Review view switch: chunk list vs document-first browsing.
 document.getElementById("reviewViewChunks").addEventListener("click", () => setReviewViewMode("chunks"));
 document.getElementById("reviewViewDocuments").addEventListener("click", () => setReviewViewMode("documents"));
-document.getElementById("docsBody").addEventListener("click", handleDocumentListClick);
+// Client-side filter for an expanded document's loaded records.
+document.getElementById("docsBody").addEventListener("input", handleDocumentRecordsFilter);
+// The "Library…" action on a Review document row is cross-tab navigation,
+// which lives here with the other tab jumps.
+document.getElementById("docsBody").addEventListener("click", (event) => {
+  const askButton = event.target.closest('[data-doc-action="ask"]');
+  if (askButton) {
+    const name = askButton.dataset.docName || askButton.closest("tr.doc-row")?.querySelector("strong")?.textContent || "";
+    if (name) {
+      askAboutDocument(name);
+    }
+    return;
+  }
+  const libLink = event.target.closest('[data-doc-action="open-library"]');
+  if (libLink) {
+    const hash = libLink.dataset.docHash || "";
+    if (hash) {
+      state.pdfSearch = hash;
+      if (els.pdfSearchInput) {
+        els.pdfSearchInput.value = hash;
+      }
+      state.pdfOffset = 0;
+      activateTab("library");
+      refreshPdfs({ force: true });
+    }
+    return;
+  }
+  handleDocumentListClick(event);
+});
 if (els.compactIndexButton) {
   els.compactIndexButton.addEventListener("click", enqueueCompact);
 }
@@ -789,12 +905,41 @@ if (els.shutdownServerButton) {
 if (els.pdfBulkRerunButton) {
   els.pdfBulkRerunButton.addEventListener("click", bulkRerunSelected);
 }
+if (els.pdfBulkReindexButton) {
+  els.pdfBulkReindexButton.addEventListener("click", bulkReindexSelected);
+}
 if (els.pdfBulkDeleteButton) {
   els.pdfBulkDeleteButton.addEventListener("click", bulkDeleteSelected);
 }
 // Preview mode toggle: PDF page vs extracted Markdown text.
 els.pdfPreviewModePdf.addEventListener("click", () => setPdfPreviewMode("pdf"));
 els.pdfPreviewModeText.addEventListener("click", () => setPdfPreviewMode("text"));
+els.pdfPreviewFrame.addEventListener("load", pdfPreviewFrameDidLoad);
+// Preview modal "Open in Review": jump to the Review tab's Documents view for
+// the document being previewed.
+if (els.pdfPreviewOpenInReviewButton) {
+  els.pdfPreviewOpenInReviewButton.addEventListener("click", () => {
+    const hash = consumePdfPreviewHashForReview();
+    if (!hash) {
+      return;
+    }
+    closePdfPreview();
+    activateTab("index", { refreshUpload: false });
+    openReviewForDocument(hash);
+  });
+}
+// Preview modal "Ask about this": prime the Ask composer with a question
+// scaffold scoped to the document being previewed.
+if (els.pdfPreviewAskButton) {
+  els.pdfPreviewAskButton.addEventListener("click", () => {
+    const filename = currentPdfPreviewFilename();
+    if (!filename) {
+      return;
+    }
+    closePdfPreview();
+    askAboutDocument(filename);
+  });
+}
 // Templates dialog + "Ask about this" selection pill (see web/js/usability.js).
 initUsabilityHelpers();
 document.addEventListener("visibilitychange", handleVisibilityChange);

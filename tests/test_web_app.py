@@ -2769,6 +2769,45 @@ def test_jobs_endpoint_reports_active_job_count(monkeypatch):
     assert response.json()["active_count"] == 2
 
 
+def test_jobs_endpoint_filters_by_status(monkeypatch):
+    class FakeQueue:
+        def list_jobs(self):
+            return [
+                {"id": "job-running", "status": "running"},
+                {"id": "job-paused", "status": "paused_for_queries"},
+                {"id": "job-done", "status": "done"},
+                {"id": "job-failed", "status": "failed"},
+            ]
+
+        def state_version(self):
+            return 0
+
+    monkeypatch.setattr(web_app, "job_queue", FakeQueue())
+
+    client = TestClient(web_app.app)
+
+    # "active" is the queued/running/paused composite the UI offers.
+    response = client.get("/api/jobs", params={"status": "active"})
+    assert response.status_code == 200
+    assert [job["id"] for job in response.json()["jobs"]] == ["job-running", "job-paused"]
+    assert response.json()["total"] == 2
+    # active_count stays global (it drives polling cadence, not the table).
+    assert response.json()["active_count"] == 2
+
+    # A specific status narrows to exactly those rows; matching is
+    # case-insensitive, and the default remains unfiltered.
+    failed = client.get("/api/jobs", params={"status": "failed"})
+    assert [job["id"] for job in failed.json()["jobs"]] == ["job-failed"]
+    assert client.get("/api/jobs", params={"status": "Failed"}).json()["total"] == 1
+    assert client.get("/api/jobs").json()["total"] == 4
+
+    # Unknown filters are a clean 400, and the filter participates in the
+    # ETag seed so two filters never share a cache entry.
+    assert client.get("/api/jobs", params={"status": "banana"}).status_code == 400
+    done = client.get("/api/jobs", params={"status": "done"})
+    assert done.headers["etag"] != failed.headers["etag"]
+
+
 def test_jobs_endpoint_uses_conditional_etag(monkeypatch):
     class FakeQueue:
         def __init__(self):
@@ -3317,8 +3356,15 @@ def test_pdf_bulk_trust_endpoint_reports_partial_failures(monkeypatch, workspace
     )
 
     assert response.status_code == 200
+    # Empty entries are dropped silently; a list with no usable hash is a 400.
     assert response.json()["updated"][0]["source_hash"] == "hash-a"
-    assert response.json()["failed"][0]["error"] == "source_hash cannot be empty"
+    assert response.json()["failed"] == []
+    empty = TestClient(web_app.app).post(
+        "/api/pdfs/trust/bulk",
+        json={"source_hashes": ["", "  "], "source_group": "official"},
+    )
+    assert empty.status_code == 400
+    assert "At least one source hash" in empty.json()["detail"]
 
 
 def test_pdf_bulk_trust_endpoint_rejects_invalid_source_group():
@@ -3914,7 +3960,7 @@ def test_frontend_pdf_trust_actions_record_reviewer_name():
     assert "selectedPdfHashes" in script
     assert "applyBulkTagGroup" in script
     assert 'requestJson("/api/pdfs/trust/bulk"' in script
-    assert "selectAllUntaggedPdfs" in script
+    assert "selectAllVisiblePdfs" in script
     assert "data-pdf-select=" in script
 
 

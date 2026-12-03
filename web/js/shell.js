@@ -1,6 +1,6 @@
 // App shell: sidebar, theme, shortcuts, settings, walkthrough, cache prompt.
 
-import { SHORTCUT_SEQUENCE_TIMEOUT_MS, els, getCookie, requestJson, setCookie, state } from "./core.js";
+import { SHORTCUT_SEQUENCE_TIMEOUT_MS, els, getCookie, requestJson, setCookie, showToast, state } from "./core.js";
 import { refreshJobs, shortSha, updateComposerSettingsSummary } from "./status.js";
 import { refreshPdfs, removeWalkthroughFakePdf } from "./library.js";
 import { refreshCategories } from "./categories.js";
@@ -127,6 +127,133 @@ function activateTab(tabTarget, options = {}) {
   }
   if (tabTarget === "admin") {
     refreshAdminPanel({ force: options.forceRefresh === true });
+  }
+  syncHashFromState(true);
+}
+
+// -- URL deep links -----------------------------------------------------------
+// The location hash carries the active tab plus the Library/Review filter,
+// search, and page state ("#/tab=library&q=...&status=queued&page=2"). Tab
+// changes push a history entry (Back returns to the previous tab); filter and
+// page updates replaceState so they never spam history.
+
+const HASH_KNOWN_TABS = new Set(["upload", "library", "index", "chat", "admin", "guide"]);
+
+
+export function restoreStateFromHash() {
+  const raw = String(window.location.hash || "").replace(/^#\/?/, "");
+  if (!raw) {
+    return "";
+  }
+  let params;
+  try {
+    params = new URLSearchParams(raw);
+  } catch {
+    return "";
+  }
+  const tab = String(params.get("tab") || "").toLowerCase();
+  if (tab === "library") {
+    state.pdfSearch = params.get("q") || "";
+    for (const [key, param] of [
+      ["pdfGroupFilter", "group"],
+      ["pdfTrustFilter", "trust"],
+      ["pdfStatusFilter", "status"],
+      ["pdfQualityFilter", "quality"],
+      ["pdfCategoryFilter", "category"],
+    ]) {
+      const value = String(params.get(param) || "all").toLowerCase();
+      state[key] = value || "all";
+    }
+    state.pdfSort = String(params.get("sort") || "");
+    const page = Math.max(0, Number(params.get("page")) || 0);
+    state.pdfOffset = page * (Number(state.pdfPageSize) || 25);
+    return "library";
+  }
+  if (tab === "index") {
+    state.reviewViewMode = params.get("view") === "documents" ? "documents" : "chunks";
+    state.indexCategory = String(params.get("category") || "general").toLowerCase() || "general";
+    const page = Math.max(0, Number(params.get("page")) || 0);
+    if (state.reviewViewMode === "documents") {
+      state.docsSearch = params.get("q") || "";
+      state.docsOffset = page * (Number(state.docsPageSize) || 25);
+    } else {
+      state.search = params.get("q") || "";
+      state.offset = page * (Number(state.indexPageSize) || 20);
+    }
+    return "index";
+  }
+  return HASH_KNOWN_TABS.has(tab) ? tab : "";
+}
+
+
+export function syncHashFromState(push = false) {
+  const params = new URLSearchParams();
+  const tab = state.activeTab;
+  if (tab === "library") {
+    params.set("tab", "library");
+    if (state.pdfSearch) {
+      params.set("q", state.pdfSearch);
+    }
+    for (const [param, value] of [
+      ["group", state.pdfGroupFilter],
+      ["trust", state.pdfTrustFilter],
+      ["status", state.pdfStatusFilter],
+      ["quality", state.pdfQualityFilter],
+      ["category", state.pdfCategoryFilter],
+    ]) {
+      if (value && value !== "all") {
+        params.set(param, value);
+      }
+    }
+    if (state.pdfSort) {
+      params.set("sort", state.pdfSort);
+    }
+    const limit = Number(state.pdfPageSize) || 25;
+    if (state.pdfPageSize !== "all" && state.pdfOffset > 0 && limit > 0) {
+      params.set("page", String(Math.floor(state.pdfOffset / limit)));
+    }
+  } else if (tab === "index") {
+    params.set("tab", "index");
+    if ((state.reviewViewMode || "chunks") === "documents") {
+      params.set("view", "documents");
+      if (state.docsSearch) {
+        params.set("q", state.docsSearch);
+      }
+      if (state.indexCategory && state.indexCategory !== "general") {
+        params.set("category", state.indexCategory);
+      }
+      const limit = Number(state.docsPageSize) || 25;
+      if (state.docsPageSize !== "all" && state.docsOffset > 0 && limit > 0) {
+        params.set("page", String(Math.floor(state.docsOffset / limit)));
+      }
+    } else {
+      if (state.search) {
+        params.set("q", state.search);
+      }
+      if (state.indexCategory && state.indexCategory !== "general") {
+        params.set("category", state.indexCategory);
+      }
+      const limit = Number(state.indexPageSize) || 20;
+      if (state.indexPageSize !== "all" && state.offset > 0 && limit > 0) {
+        params.set("page", String(Math.floor(state.offset / limit)));
+      }
+    }
+  } else if (tab && tab !== "chat") {
+    params.set("tab", tab);
+  }
+  const query = params.toString();
+  const next = query ? `#/${query}` : "#/";
+  if (window.location.hash === next) {
+    return;
+  }
+  try {
+    if (push) {
+      window.history.pushState(null, "", next);
+    } else {
+      window.history.replaceState(null, "", next);
+    }
+  } catch {
+    // History API can throw on sandboxed origins; the hash is best-effort.
   }
 }
 
@@ -309,6 +436,7 @@ function handleGlobalShortcut(event) {
   }
   if ((event.key === "n" || event.key === "N") && state.activeTab === "chat") {
     if (state.streamingChatId) {
+      showToast("Wait for the current answer to finish (or press Stop) before starting a new chat.", { kind: "info" });
       return;
     }
     event.preventDefault();

@@ -49,6 +49,10 @@ TRUST_STATUS_WEIGHTS: dict[str, float] = {
     "approved": 1.0,
     "unreviewed": 0.95,
     "stale": 0.6,
+    # A human "rejected" verdict is a stronger risk signal than a stale flag:
+    # without an explicit weight it fell back to the unreviewed 0.95 and
+    # rejected sources ranked alongside never-reviewed ones.
+    "rejected": 0.3,
 }
 
 TRUST_STATUS_DEFAULT_WEIGHT = TRUST_STATUS_WEIGHTS["unreviewed"]
